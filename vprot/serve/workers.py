@@ -752,9 +752,21 @@ class EsmFold2Worker:
         os.replace(tmp_job, final_job)
 
         deadline = time.monotonic() + timeout_s
+        empty_since: float | None = None
         while time.monotonic() < deadline:
             if done_file.is_file():
-                code = int(done_file.read_text(encoding="utf-8").strip() or "1")
+                try:
+                    raw = done_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    raw = ""
+                if not raw:
+                    now = time.monotonic()
+                    if empty_since is None:
+                        empty_since = now
+                    if now - empty_since < 1.0:
+                        time.sleep(0.02)
+                        continue
+                code = int(raw or "1")
                 conf = _load_summary_confidences(out_path) if code == 0 else {}
                 return code, conf
             if self._proc.poll() is not None:

@@ -195,7 +195,9 @@ def test_af3_dialect_refold_server_and_boltz2_compat(tmp_path: Path, monkeypatch
                         json.dumps({"iptm": 0.77, "ptm": 0.89, "ranking_score": 0.82}),
                         encoding="utf-8",
                     )
-                    jp.with_suffix(".done").write_text("0\n", encoding="utf-8")
+                    done_tmp = jp.with_suffix(".done.tmp")
+                    done_tmp.write_text("0\n", encoding="utf-8")
+                    os.replace(done_tmp, jp.with_suffix(".done"))
                     return
                 threading.Event().wait(0.01)
 
@@ -406,7 +408,9 @@ def test_esmfold2_worker_lifecycle_mocked(tmp_path: Path, monkeypatch: pytest.Mo
                         json.dumps({"ptm": 0.91, "iptm": None, "mean_plddt": 88.4}),
                         encoding="utf-8",
                     )
-                    jp.with_suffix(".done").write_text("0\n", encoding="utf-8")
+                    done_tmp = jp.with_suffix(".done.tmp")
+                    done_tmp.write_text("0\n", encoding="utf-8")
+                    os.replace(done_tmp, jp.with_suffix(".done"))
                     handled += 1
                     continue
                 threading.Event().wait(0.01)
