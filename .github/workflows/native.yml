@@ -86,7 +86,9 @@ jobs:
             "cuda-nvtx-${v}" \
             "cuda-cupti-${v}" \
             "cuda-cccl-${v}" \
-            "libcublas-devel-${v}"
+            "libcublas-devel-${v}" \
+            "libcusolver-devel-${v}" \
+            "libcurand-devel-${v}"
           test -f "/usr/local/cuda-${{ matrix.cuda }}/include/nvtx3/nvToolsExt.h" || \
             find "/usr/local/cuda-${{ matrix.cuda }}" -name "nvToolsExt.h" | grep -q .
           find "/usr/local/cuda-${{ matrix.cuda }}" -name "libcuda.so" | grep -q .
