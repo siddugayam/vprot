@@ -12,8 +12,10 @@
 #   bash vprot/_build/build_ext.sh --with-cf-af2            # also fetch/build cf-af2 refolding binary
 #   bash vprot/_build/build_ext.sh --with-cf-ef2            # also build cf-ef2 ESMFold2 binary
 #   bash vprot/_build/build_ext.sh --with-vprot-bins        # also fetch/build standalone vProt C++/CUDA/Metal binaries
-#   bash vprot/_build/build_ext.sh --from-source            # force local nvcc compilation
+#   bash vprot/_build/build_ext.sh --from-source            # force local nvcc/hipcc compilation
+#   bash vprot/_build/build_ext.sh --rocm                   # build native AMD ROCm / HIP backend
 #   bash vprot/_build/build_ext.sh --archs 90               # single-arch fast local build (H100/H200)
+#   bash vprot/_build/build_ext.sh --rocm --archs gfx908    # single-arch ROCm build (MI100)
 #   bash vprot/_build/build_ext.sh --prebuilt-only          # fetch prebuilt only (fail if unavailable)
 #   bash vprot/_build/build_ext.sh --help
 #
@@ -25,6 +27,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ARCHS="${BC2_CUDA_ARCHS:-80;89;90;120}"
+HIP_ARCHS="${VPROT_HIP_ARCHS:-gfx908;gfx90a;gfx942;gfx1100}"
+ENABLE_ROCM="${VPROT_ENABLE_ROCM:-0}"
+ARCHS_EXPLICIT=0
 BUILD_CF_AF2="${BC2_BUILD_CF_AF2:-0}"
 BUILD_CF_AF3="${VPROT_BUILD_CF_AF3:-0}"
 BUILD_CF_EF2="${VPROT_BUILD_CF_EF2:-0}"
@@ -40,8 +45,9 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 while (($#)); do
   case "$1" in
     --archs)
-      (($# >= 2)) || fail "--archs requires a value such as 90 or '80;89;90;120'"
-      ARCHS="$2"; FROM_SOURCE=1; shift ;;
+      (($# >= 2)) || fail "--archs requires a value such as 90 or '80;89;90;120' or 'gfx908;gfx90a;gfx942;gfx1100'"
+      ARCHS="$2"; HIP_ARCHS="$2"; ARCHS_EXPLICIT=1; FROM_SOURCE=1; shift ;;
+    --rocm) ENABLE_ROCM=1; FROM_SOURCE=1 ;;
     --with-cf-af2) BUILD_CF_AF2=1 ;;
     --with-cf-af3) BUILD_CF_AF3=1 ;;
     --with-cf-ef2) BUILD_CF_EF2=1 ;;
@@ -117,6 +123,38 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     fi
   fi
   echo "=== macOS Metal build complete ==="
+  exit 0
+fi
+
+# Auto-detect AMD ROCm when explicitly requested or when hipcc exists without nvcc.
+ROCM_ROOT="${ROCM_PATH:-/opt/rocm}"
+HIPCC_BIN="$(command -v hipcc || true)"
+if [[ -z "${HIPCC_BIN}" && -x "${ROCM_ROOT}/bin/hipcc" ]]; then
+  HIPCC_BIN="${ROCM_ROOT}/bin/hipcc"
+fi
+if [[ "${ENABLE_ROCM}" == "0" && -n "${HIPCC_BIN}" ]] && ! command -v nvcc >/dev/null 2>&1; then
+  ENABLE_ROCM=1
+fi
+
+if [[ "${ENABLE_ROCM}" == "1" || "${ENABLE_ROCM}" == "ON" ]]; then
+  [[ -n "${CMAKE_BIN}" ]] || fail "cmake not found on PATH. Install CMake >= 3.24 or set CMAKE_BIN."
+  [[ -n "${HIPCC_BIN}" ]] || fail "hipcc not found. Set ROCM_PATH or install ROCm."
+  ROCM_BIN_DIR="$(dirname "${HIPCC_BIN}")"
+  ROCM_ROOT="$(cd "${ROCM_BIN_DIR}/.." && pwd)"
+  export PATH="${ROCM_BIN_DIR}:${PATH}"
+  export ROCM_PATH="${ROCM_ROOT}"
+  JOBS="${BC2_BUILD_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-4}}"
+  ROCM_CXX="${ROCM_ROOT}/bin/amdclang++"
+  [[ -x "${ROCM_CXX}" ]] || ROCM_CXX="$(command -v g++ || echo "${HIPCC_BIN}")"
+  echo "=== Building AMD ROCm / HIP vProt binaries (archs: ${HIP_ARCHS}, jobs: ${JOBS}) ==="
+  "${CMAKE_BIN}" -S "${ROOT}" -B "${ROOT}/build" \
+    -DVPROT_ENABLE_ROCM=ON \
+    -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
+    -DCMAKE_CXX_COMPILER="${ROCM_CXX}" \
+    -DCMAKE_HIP_COMPILER="${ROCM_ROOT}/bin/amdclang++" \
+    -DCMAKE_HIP_ARCHITECTURES="${HIP_ARCHS}"
+  "${CMAKE_BIN}" --build "${ROOT}/build" -j"${JOBS}"
+  echo "=== AMD ROCm / HIP build complete ==="
   exit 0
 fi
 

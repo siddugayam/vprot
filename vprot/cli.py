@@ -849,11 +849,16 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "info" or args.cmd is None:
         gpus = detect_gpus()
-        print(f"vProt {__version__} (cuDesign native CUDA engine)")
+        print(f"vProt {__version__} (cuDesign native GPU engine)")
         if gpus:
             for idx, g in enumerate(gpus):
+                cap = g.compute_cap
+                if cap and cap[0].isdigit():
+                    arch_label = f"sm_{cap.replace('.', '')}"
+                else:
+                    arch_label = cap or "gpu"
                 print(
-                    f"  GPU {idx}: {g.name} (sm_{g.compute_cap.replace('.', '')}, "
+                    f"  GPU {idx}: {g.name} ({arch_label}, "
                     f"{g.memory_mib} MiB, driver {g.driver_version})"
                 )
         else:
@@ -866,7 +871,7 @@ def main(argv: list[str] | None = None) -> int:
         for cf_name in ("cf-af3", "cf-af2", "cf-ef2"):
             if find_colabfold_cuda_binary(cf_name) is not None:
                 found.append(cf_name)
-        print(f"  Native CUDA binaries: {', '.join(found) if found else 'none built yet'}")
+        print(f"  Native binaries: {', '.join(found) if found else 'none built yet'}")
         eng_summary = ", ".join(
             f"{name} ({'ready' if info.get('ready') else 'not built'})"
             for name, info in list_engines().items()
