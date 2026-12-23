@@ -1,7 +1,7 @@
 # Prebuilt manylinux_2_28 native binaries for ALL cuDesign engines:
 #   - _core-cp312-cuda{12,13}-{x86_64,aarch64}.so      (BindCraft2 + Germinal AF2-Multimer grad, static libcudart)
 #   - cf-af2-cuda{12,13}-{x86_64,aarch64}              (resident AF2 refolding server)
-#   - vprot-bins-cuda{12,13}-{x86_64,aarch64}.tar.gz (vprot-{mpnn,rf2,rfdiff,rfab,test-se3,boltzif,boltzgen,relax} + cf-af3 + af3-featurise)
+#   - vprot-bins-cuda{12,13}-{x86_64,aarch64}.tar.gz (all 21 vprot-* standalone engines + cf-af3 + af3-featurise)
 #
 # Published to GitHub Release `native-<hash>` (vprot/_build/source_hash.py) on main or
 # manual dispatch, where `cudesign fetch --all` / `vprot/_build/build_ext.sh --all`
@@ -82,17 +82,29 @@ jobs:
             -o /etc/yum.repos.d/cuda-rhel8.repo
           dnf -q install -y \
             "cuda-minimal-build-${v}" \
+            "cuda-libraries-devel-${v}" \
             "cuda-driver-devel-${v}" \
             "cuda-nvtx-${v}" \
             "cuda-cupti-${v}" \
-            "cuda-cccl-${v}" \
-            "libcublas-devel-${v}" \
-            "libcusolver-devel-${v}" \
-            "libcurand-devel-${v}"
+            "cuda-cccl-${v}"
+          echo "/usr/local/cuda-${{ matrix.cuda }}/lib64" > /etc/ld.so.conf.d/cuda-ci.conf
+          ldconfig
           test -f "/usr/local/cuda-${{ matrix.cuda }}/include/nvtx3/nvToolsExt.h" || \
             find "/usr/local/cuda-${{ matrix.cuda }}" -name "nvToolsExt.h" | grep -q .
-          find "/usr/local/cuda-${{ matrix.cuda }}" -name "libcuda.so" | grep -q .
-          find "/usr/local/cuda-${{ matrix.cuda }}" -name "cupti.h" | grep -q .
+          for req in libcuda.so libcublas.so libcublasLt.so libcusolver.so libcusparse.so libcurand.so libnvJitLink.so cupti.h; do
+            find "/usr/local/cuda-${{ matrix.cuda }}" -name "${req}" | grep -q . || {
+              echo "ERROR: Missing required CUDA toolkit file: ${req}" >&2
+              exit 1
+            }
+          done
+          for lib in libcublas.so libcusolver.so libcurand.so; do
+            libpath="/usr/local/cuda-${{ matrix.cuda }}/lib64/${lib}"
+            if ldd "${libpath}" | grep "not found" | grep -vq "libcuda\.so"; then
+              echo "ERROR: Unresolved transitive dependency in ${libpath}:" >&2
+              ldd "${libpath}" >&2
+              exit 1
+            fi
+          done
           /opt/python/cp312-cp312/bin/python -m pip install -q --no-cache-dir \
             "cmake>=3.24" "nanobind>=2.0" "jax>=0.11,<0.12" "jaxlib>=0.11,<0.12"
 
@@ -102,6 +114,8 @@ jobs:
           set -euo pipefail
           export PATH="/usr/local/cuda-${{ matrix.cuda }}/bin:/opt/python/cp312-cp312/bin:${PATH}"
           export CUDAToolkit_ROOT="/usr/local/cuda-${{ matrix.cuda }}"
+          export LD_LIBRARY_PATH="/usr/local/cuda-${{ matrix.cuda }}/lib64:${LD_LIBRARY_PATH:-}"
+          export LIBRARY_PATH="/usr/local/cuda-${{ matrix.cuda }}/lib64:${LIBRARY_PATH:-}"
           export PYTHON_BIN="/opt/python/cp312-cp312/bin/python"
           export CMAKE_BIN="/opt/python/cp312-cp312/bin/cmake"
           export BC2_CUDA_ARCHS="${{ matrix.cuda_archs }}"
@@ -138,7 +152,12 @@ jobs:
           strip --strip-unneeded "out/${core_out}"
           strip "out/${cf2_out}"
 
-          for b in vprot-mpnn vprot-rf2 vprot-rfdiff vprot-rfab vprot-test-se3 vprot-test-vmm vprot-boltzif vprot-boltzgen vprot-relax; do
+          for b in \
+            vprot-mpnn vprot-rf2 vprot-rfdiff vprot-rfab vprot-test-se3 vprot-test-vmm \
+            vprot-boltzif vprot-boltzgen vprot-relax \
+            vprot-esmc vprot-progen2 vprot-esm-if1 vprot-caliby \
+            vprot-rfdiff1 vprot-pxdesign vprot-genie3 vprot-atlasfold \
+            vprot-complexa vprot-rfd3 vprot-ef2inv vprot-mosaic; do
             test -x "build/${b}"
             cp "build/${b}" "stage/build/${b}"
             strip "stage/build/${b}"
