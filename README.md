@@ -4,9 +4,9 @@
 [![License](https://img.shields.io/badge/code%20license-Apache%202.0-blue.svg)](LICENSE)
 [![CI](https://github.com/vbio-project/vprot/actions/workflows/ci.yml/badge.svg)](https://github.com/vbio-project/vprot/actions/workflows/ci.yml)
 
-**High-throughput, memory-efficient native C++/CUDA and Apple Silicon Metal inference and design engine for protein foundation models** — part of the **[vBio Project](https://github.com/vbio-project)**.
+**High-throughput, memory-efficient native C++/CUDA, AMD ROCm/HIP, and Apple Silicon Metal inference and design engine for protein foundation models** — part of the **[vBio Project](https://github.com/vbio-project)**.
 
-`vProt` replaces heavy Python/PyTorch/JAX/DGL/PyRosetta stacks with resident-weight native GPU engines, whole-step CUDA Graphs, CUDA VMM virtualized arenas, and Apple Silicon Metal — delivering multi-× speedups and lower VRAM with **strict IEEE FP32 oracle parity (`--exact`)** across NVIDIA Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_120`), DGX Spark (`sm_121`), and Apple Silicon (`M1`–`M4`).
+`vProt` replaces heavy Python/PyTorch/JAX/DGL/PyRosetta stacks with resident-weight native GPU engines, whole-step CUDA/HIP Graphs, virtualized GPU arenas, and Apple Silicon Metal — delivering multi-× speedups and lower VRAM with **strict IEEE FP32 oracle parity (`--exact`)** across NVIDIA Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_120`), DGX Spark (`sm_121`), AMD Instinct / Radeon ROCm (`gfx908`, `gfx90a`, `gfx942`, `gfx1100`), and Apple Silicon (`M1`–`M4`).
 
 > [!CAUTION]
 > 1. **License Scope & Weights:** Apache License 2.0 covers **only** original code written for `vProt`. `vProt` never bundles, mirrors, or re-licenses model weights — checkpoints are fetched directly from upstream hosts under their own licenses. See **[Model Weights & Licenses](docs/licensing.md)**, [LICENSE](LICENSE), and [NOTICE](NOTICE).
@@ -15,7 +15,7 @@
 
 ## Supported Engines (`v0.2.0`)
 
-All engines support `--fast` (default Tensor Core / MPS) and `--exact` (strict FP32), unified execution (`vprot run`), and resident multi-model serving (`vprot serve`) on **NVIDIA CUDA** and **Apple Silicon Metal**:
+All engines support `--fast` (default Tensor Core / Matrix Core / MPS) and `--exact` (strict FP32), unified execution (`vprot run`), and resident multi-model serving (`vprot serve`) on **NVIDIA CUDA**, **AMD ROCm / HIP**, and **Apple Silicon Metal**:
 
 | Engine ID | Upstream Reference | Verified Highlights |
 |---|---|---|
@@ -78,7 +78,7 @@ Full guides, per-engine recipes, serving API reference, and benchmark reports li
 - **[Installation](docs/getting-started/installation.md)** — CUDA 12/13 prebuilts, source builds, Apple Silicon Metal, and weight setup
 - **[Quick Start & Hub CLI](docs/getting-started/quickstart.md)** — `vprot run`, Python API, `vprot serve`, and repository layout
 - **Engine Guides:** [vProt-RFantibody & MPNN](docs/engines/rfantibody.md) · [vProt-BoltzGen & BoltzIF](docs/engines/boltzgen.md) · [vProt-BindCraft2](docs/engines/bindcraft2.md) · [vProt-Germinal & Relax](docs/engines/germinal.md)
-- **[Resident Serving & VMM](docs/SERVING_ARCHITECTURE.md)** · **[Apple Silicon Metal](docs/METAL_BACKEND.md)** · **[Architecture Blueprint](docs/ARCHITECTURE_BLUEPRINT.md)** · **[Roadmap](ROADMAP.md)**
+- **[Resident Serving & VMM](docs/SERVING_ARCHITECTURE.md)** · **[AMD ROCm (HIP)](docs/ROCM_BACKEND.md)** · **[Apple Silicon Metal](docs/METAL_BACKEND.md)** · **[Architecture Blueprint](docs/ARCHITECTURE_BLUEPRINT.md)** · **[Roadmap](ROADMAP.md)**
 - **[Model Weights & Third-Party Licenses](docs/licensing.md)** — per-model upstream license table & hosting terms
 
 ## Acknowledgements

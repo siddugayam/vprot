@@ -336,7 +336,12 @@ if(VPROT_ENABLE_ROCM)
   endif()
   if(VPROT_ROCM_ROOT)
     list(APPEND CMAKE_PREFIX_PATH "${VPROT_ROCM_ROOT}")
-    set(CMAKE_BUILD_RPATH "${VPROT_ROCM_ROOT}/lib")
+    list(APPEND CMAKE_BUILD_RPATH "${VPROT_ROCM_ROOT}/lib")
+    get_filename_component(_VPROT_ROCM_PARENT "${VPROT_ROCM_ROOT}" DIRECTORY)
+    if(EXISTS "${_VPROT_ROCM_PARENT}/lib")
+      list(APPEND CMAKE_BUILD_RPATH "${_VPROT_ROCM_PARENT}/lib")
+    endif()
+    list(REMOVE_DUPLICATES CMAKE_BUILD_RPATH)
   endif()
 
   find_package(hip REQUIRED)
@@ -400,6 +405,58 @@ if(VPROT_ENABLE_ROCM)
       csrc/cuda/mpnn/main.cu
     )
     target_link_libraries(vprot-mpnn PRIVATE vprot_mpnn)
+  endif()
+
+  if(VPROT_BUILD_RFANTIBODY AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/rfantibody/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/rfantibody)
+  endif()
+
+  if(VPROT_BUILD_BOLTZGEN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/boltzgen/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/boltzgen)
+  endif()
+
+  if(VPROT_BUILD_RELAX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/relax/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/relax)
+  endif()
+
+  if(VPROT_BUILD_PLM AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/plm/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/plm)
+  endif()
+
+  if(VPROT_BUILD_INVFOLD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/invfold/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/invfold)
+  endif()
+
+  if(VPROT_BUILD_RFDIFF1 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/rfdiff1/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/rfdiff1)
+  endif()
+
+  if(VPROT_BUILD_PXDESIGN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/pxdesign/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/pxdesign)
+  endif()
+
+  if(VPROT_BUILD_GENIE3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/genie3/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/genie3)
+  endif()
+
+  if(VPROT_BUILD_ATLASFOLD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/atlasfold/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/atlasfold)
+  endif()
+
+  if(VPROT_BUILD_COMPLEXA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/complexa/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/complexa)
+  endif()
+
+  if(VPROT_BUILD_RFD3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/rfd3/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/rfd3)
+  endif()
+
+  if(VPROT_BUILD_EF2INV AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/ef2inv/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/ef2inv)
+  endif()
+
+  if(VPROT_BUILD_MOSAIC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/mosaic/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/mosaic)
   endif()
 
   message(STATUS "vProt configured for AMD ROCm / HIP architectures: ${CMAKE_HIP_ARCHITECTURES}")

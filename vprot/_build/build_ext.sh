@@ -127,10 +127,30 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 fi
 
 # Auto-detect AMD ROCm when explicitly requested or when hipcc exists without nvcc.
-ROCM_ROOT="${ROCM_PATH:-/opt/rocm}"
+_resolve_rocm_root() {
+  local cand sub
+  for cand in "${ROCM_PATH:-}" "/opt/rocm" /opt/rocm-*; do
+    [[ -n "${cand}" && -d "${cand}" ]] || continue
+    if [[ -x "${cand}/bin/amdclang++" && -x "${cand}/bin/hipcc" ]]; then
+      echo "${cand}"
+      return 0
+    fi
+    for sub in "${cand}"/core-*; do
+      if [[ -d "${sub}" && -x "${sub}/bin/amdclang++" && -x "${sub}/bin/hipcc" ]]; then
+        echo "${sub}"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+ROCM_ROOT="$(_resolve_rocm_root || true)"
 HIPCC_BIN="$(command -v hipcc || true)"
-if [[ -z "${HIPCC_BIN}" && -x "${ROCM_ROOT}/bin/hipcc" ]]; then
+if [[ -n "${ROCM_ROOT}" && -x "${ROCM_ROOT}/bin/hipcc" ]]; then
   HIPCC_BIN="${ROCM_ROOT}/bin/hipcc"
+elif [[ -n "${HIPCC_BIN}" && -z "${ROCM_ROOT}" ]]; then
+  ROCM_ROOT="$(cd "$(dirname "${HIPCC_BIN}")/.." && pwd)"
 fi
 if [[ "${ENABLE_ROCM}" == "0" && -n "${HIPCC_BIN}" ]] && ! command -v nvcc >/dev/null 2>&1; then
   ENABLE_ROCM=1
@@ -138,7 +158,7 @@ fi
 
 if [[ "${ENABLE_ROCM}" == "1" || "${ENABLE_ROCM}" == "ON" ]]; then
   [[ -n "${CMAKE_BIN}" ]] || fail "cmake not found on PATH. Install CMake >= 3.24 or set CMAKE_BIN."
-  [[ -n "${HIPCC_BIN}" ]] || fail "hipcc not found. Set ROCM_PATH or install ROCm."
+  [[ -n "${HIPCC_BIN}" && -x "${HIPCC_BIN}" ]] || fail "hipcc not found. Set ROCM_PATH or install ROCm."
   ROCM_BIN_DIR="$(dirname "${HIPCC_BIN}")"
   ROCM_ROOT="$(cd "${ROCM_BIN_DIR}/.." && pwd)"
   export PATH="${ROCM_BIN_DIR}:${PATH}"
@@ -146,14 +166,70 @@ if [[ "${ENABLE_ROCM}" == "1" || "${ENABLE_ROCM}" == "ON" ]]; then
   JOBS="${BC2_BUILD_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-4}}"
   ROCM_CXX="${ROCM_ROOT}/bin/amdclang++"
   [[ -x "${ROCM_CXX}" ]] || ROCM_CXX="$(command -v g++ || echo "${HIPCC_BIN}")"
-  echo "=== Building AMD ROCm / HIP vProt binaries (archs: ${HIP_ARCHS}, jobs: ${JOBS}) ==="
+  ROCM_HIP="${ROCM_ROOT}/bin/amdclang++"
+  [[ -x "${ROCM_HIP}" ]] || ROCM_HIP="${HIPCC_BIN}"
+  ROCM_RPATH="${ROCM_ROOT}/lib"
+  ROCM_PARENT_LIB="$(cd "${ROCM_ROOT}/.." && pwd)/lib"
+  if [[ -d "${ROCM_PARENT_LIB}" && "${ROCM_PARENT_LIB}" != "${ROCM_RPATH}" ]]; then
+    ROCM_RPATH="${ROCM_RPATH};${ROCM_PARENT_LIB}"
+  fi
+
+  echo "=== Building AMD ROCm / HIP standalone vProt binaries (archs: ${HIP_ARCHS}, jobs: ${JOBS}) ==="
   "${CMAKE_BIN}" -S "${ROOT}" -B "${ROOT}/build" \
     -DVPROT_ENABLE_ROCM=ON \
     -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
     -DCMAKE_CXX_COMPILER="${ROCM_CXX}" \
-    -DCMAKE_HIP_COMPILER="${ROCM_ROOT}/bin/amdclang++" \
-    -DCMAKE_HIP_ARCHITECTURES="${HIP_ARCHS}"
+    -DCMAKE_HIP_COMPILER="${ROCM_HIP}" \
+    -DCMAKE_HIP_ARCHITECTURES="${HIP_ARCHS}" \
+    -DCMAKE_BUILD_RPATH="${ROCM_RPATH}"
   "${CMAKE_BIN}" --build "${ROOT}/build" -j"${JOBS}"
+
+  if "${PYTHON_BIN}" -c "import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) for m in ('nanobind', 'jax')) else 1)" 2>/dev/null; then
+    if [[ -f "${ROOT}/csrc/rocm/bindcraft2/CMakeLists.txt" ]]; then
+      echo "=== Building AMD ROCm / HIP vprot.design.bindcraft2._core (python: ${PYTHON_BIN}, archs: ${HIP_ARCHS}) ==="
+      "${CMAKE_BIN}" -S "${ROOT}/csrc/rocm/bindcraft2" -B "${BUILD_DIR}" \
+        -DPython_EXECUTABLE="${PYTHON_BIN}" \
+        -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
+        -DCMAKE_CXX_COMPILER="${ROCM_CXX}" \
+        -DCMAKE_HIP_COMPILER="${ROCM_HIP}" \
+        -DCMAKE_HIP_ARCHITECTURES="${HIP_ARCHS}" \
+        -DCMAKE_BUILD_RPATH="${ROCM_RPATH}"
+      "${CMAKE_BIN}" --build "${BUILD_DIR}" -j"${JOBS}"
+      rm -f "${ROOT}/vprot/design/bindcraft2/_core.srchash"
+      ls -lh "${ROOT}"/vprot/design/bindcraft2/_core*.so
+    fi
+
+    if [[ -f "${ROOT}/csrc/rocm/af2ig/CMakeLists.txt" ]]; then
+      echo "=== Building AMD ROCm / HIP vprot.design.af2ig._core_af2ig (python: ${PYTHON_BIN}, archs: ${HIP_ARCHS}) ==="
+      "${CMAKE_BIN}" -S "${ROOT}/csrc/rocm/af2ig" -B "${ROOT}/build_af2ig" \
+        -DPython_EXECUTABLE="${PYTHON_BIN}" \
+        -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
+        -DCMAKE_CXX_COMPILER="${ROCM_CXX}" \
+        -DCMAKE_HIP_COMPILER="${ROCM_HIP}" \
+        -DCMAKE_HIP_ARCHITECTURES="${HIP_ARCHS}" \
+        -DCMAKE_BUILD_RPATH="${ROCM_RPATH}"
+      "${CMAKE_BIN}" --build "${ROOT}/build_af2ig" -j"${JOBS}"
+      ls -lh "${ROOT}"/vprot/design/af2ig/_core_af2ig*.so
+    fi
+
+    if [[ -f "${ROOT}/csrc/rocm/mosaic/CMakeLists.txt" ]]; then
+      echo "=== Building AMD ROCm / HIP vprot.design.mosaic._core (python: ${PYTHON_BIN}, archs: ${HIP_ARCHS}) ==="
+      "${CMAKE_BIN}" -S "${ROOT}/csrc/rocm/mosaic" -B "${ROOT}/build_mosaic_ffi" \
+        -DVPROT_MOSAIC_BUILD_FFI=ON \
+        -DPython_EXECUTABLE="${PYTHON_BIN}" \
+        -DPython3_EXECUTABLE="${PYTHON_BIN}" \
+        -DCMAKE_PREFIX_PATH="${ROCM_ROOT}" \
+        -DCMAKE_CXX_COMPILER="${ROCM_CXX}" \
+        -DCMAKE_HIP_COMPILER="${ROCM_HIP}" \
+        -DCMAKE_HIP_ARCHITECTURES="${HIP_ARCHS}" \
+        -DCMAKE_BUILD_RPATH="${ROCM_RPATH}"
+      "${CMAKE_BIN}" --build "${ROOT}/build_mosaic_ffi" --target _core -j"${JOBS}"
+      ls -lh "${ROOT}"/vprot/design/mosaic/_core*.so
+    fi
+  else
+    echo "NOTE: Skipping ROCm XLA FFI extensions (nanobind/jax not found in ${PYTHON_BIN})."
+  fi
+
   echo "=== AMD ROCm / HIP build complete ==="
   exit 0
 fi

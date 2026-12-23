@@ -95,7 +95,9 @@ __device__ __forceinline__ float vprot_block_reduce_sum(float val, float* smem) 
         if (lane == 0) smem[0] = wval;
     }
     __syncthreads();
-    return smem[0];
+    float result = smem[0];
+    __syncthreads();
+    return result;
 }
 
 // Block-wide max reduction returning the exact max in ALL threads of the block.
@@ -115,7 +117,9 @@ __device__ __forceinline__ float vprot_block_reduce_max(float val, float* smem) 
         if (lane == 0) smem[0] = wval;
     }
     __syncthreads();
-    return smem[0];
+    float result = smem[0];
+    __syncthreads();
+    return result;
 }
 
 }  // namespace vprot
