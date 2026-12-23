@@ -39,7 +39,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/vbio-project/vprot"
+Homepage = "https://vbio.dev/"
+Documentation = "https://vprot.vbio.dev/"
 Repository = "https://github.com/vbio-project/vprot"
 Issues = "https://github.com/vbio-project/vprot/issues"
 

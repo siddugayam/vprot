@@ -1,10 +1,11 @@
 # vProt
 
-[![Documentation](https://img.shields.io/badge/docs-vbio--project.github.io%2Fvprot-4f46e5?logo=materialformkdocs&logoColor=white)](https://vbio-project.github.io/vprot/)
+[![vBio](https://img.shields.io/badge/vBio-vbio.dev-00d294?logoColor=white)](https://vbio.dev/)
+[![Documentation](https://img.shields.io/badge/docs-vprot.vbio.dev-4f46e5?logo=materialformkdocs&logoColor=white)](https://vprot.vbio.dev/)
 [![License](https://img.shields.io/badge/code%20license-Apache%202.0-blue.svg)](LICENSE)
 [![CI](https://github.com/vbio-project/vprot/actions/workflows/ci.yml/badge.svg)](https://github.com/vbio-project/vprot/actions/workflows/ci.yml)
 
-**High-throughput, memory-efficient native C++/CUDA and Apple Silicon Metal inference and design engine for protein foundation models** — part of the **[vBio Project](https://github.com/vbio-project)**.
+**High-throughput, memory-efficient native C++/CUDA and Apple Silicon Metal inference and design engine for protein foundation models** — part of the **[vBio Project](https://vbio.dev/)**.
 
 `vProt` replaces heavy Python/PyTorch/JAX/DGL/PyRosetta stacks with resident-weight native GPU engines, whole-step CUDA Graphs, CUDA VMM virtualized arenas, and Apple Silicon Metal — delivering multi-× speedups and lower VRAM with **strict IEEE FP32 oracle parity (`--exact`)** across NVIDIA Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_120`), DGX Spark (`sm_121`), and Apple Silicon (`M1`–`M4`).
 
@@ -35,7 +36,7 @@ Every row above is available through **`vprot serve`** and the unified Hub **`vp
 
 ![Resident Multi-Model Serving: Warm Steady-State HTTP Latency & 4-Arch Soak](docs/assets/vprot_serving_latency.png)
 
-> All charts are reproducibly generated via `python benchmarks/plot_readme_charts.py`. See the **[Full Documentation & Benchmarks](https://vbio-project.github.io/vprot/)** for inverse-folding scaling, Metal vs. CUDA profiles, and strict FP32 parity tables.
+> All charts are reproducibly generated via `python benchmarks/plot_readme_charts.py`. See the **[Full Documentation & Benchmarks](https://vprot.vbio.dev/)** for inverse-folding scaling, Metal vs. CUDA profiles, and strict FP32 parity tables.
 
 ## Quick Start
 
@@ -73,7 +74,7 @@ with VProtClient("http://127.0.0.1:8000") as client:
 
 ## Documentation
 
-Full guides, per-engine recipes, serving API reference, and benchmark reports live at **[vbio-project.github.io/vprot](https://vbio-project.github.io/vprot/)** (also browsable directly in [`docs/`](docs/)):
+Full guides, per-engine recipes, serving API reference, and benchmark reports live at **[vprot.vbio.dev](https://vprot.vbio.dev/)** (also browsable directly in [`docs/`](docs/)):
 
 - **[Installation](docs/getting-started/installation.md)** — CUDA 12/13 prebuilts, source builds, Apple Silicon Metal, and weight setup
 - **[Quick Start & Hub CLI](docs/getting-started/quickstart.md)** — `vprot run`, Python API, `vprot serve`, and repository layout
