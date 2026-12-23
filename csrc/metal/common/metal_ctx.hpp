@@ -243,6 +243,8 @@ public:
                 float beta = 0.0f);
 
     std::string device_name() const;
+    size_t max_buffer_length() const;
+    size_t recommended_working_set_bytes() const;
 
 private:
     struct Impl;

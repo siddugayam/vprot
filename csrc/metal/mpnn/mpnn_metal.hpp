@@ -98,9 +98,6 @@ public:
         f16_arena_.reset();
         enc_cap_L_ = 0;
         enc_cap_K_ = 0;
-        dec_cap_B_ = 0;
-        dec_cap_L_ = 0;
-        dec_cap_K_ = 0;
         return enc_arena_.trim_physical(0) + dec_arena_.trim_physical(0) + f16_arena_.trim_physical(0);
     }
 
@@ -146,8 +143,30 @@ private:
         std::vector<DecLayerW> dec;
     };
 
+    size_t arena_budget_bytes() const;
+    int choose_batch_chunk(int B, size_t per_seq_dec_bytes, size_t per_seq_f16_bytes, size_t extra_per_seq_bytes = 0) const;
     void ensure_enc_capacity(int L, int K);
-    void ensure_dec_capacity(int B, int L, int K);
+    void ensure_parallel_dec_capacity(int B, int L, int K);
+    void ensure_step_dec_capacity(int B, int L, int K);
+    void forward_log_probs_chunk(int B,
+                                 const int32_t* S_host,
+                                 const int32_t* decoding_order_host,
+                                 float* out_log_probs_host);
+    void sample_batched_chunk(int B,
+                              const int32_t* S_true_host,
+                              const float* chain_mask_eff_host,
+                              const int32_t* decoding_order_host,
+                              const MpnnSampleOptions& opts,
+                              const float* uniforms_host,
+                              int32_t* out_S_host,
+                              float* out_probs_host,
+                              float* out_logits_host);
+    MultistateResult sample_multistate_chunk(int B,
+                                             const std::vector<MultistateBackbone>& states,
+                                             const std::vector<std::vector<int32_t>>& tied_groups,
+                                             const MpnnSampleOptions& opts,
+                                             const int32_t* group_order_host,
+                                             const float* uniforms_host);
     void run_linear(const metal::MetalSlice& x,
                     const metal::MetalSlice& w_f32,
                     const metal::MetalSlice* w_f16,
@@ -189,9 +208,6 @@ private:
     int enc_cap_K_ = 0;
     metal::MetalArena enc_arena_;
 
-    int dec_cap_B_ = 0;
-    int dec_cap_L_ = 0;
-    int dec_cap_K_ = 0;
     metal::MetalArena dec_arena_;
     metal::MetalArena f16_arena_;
 

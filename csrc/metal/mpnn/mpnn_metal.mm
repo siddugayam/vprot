@@ -1,7 +1,9 @@
 #include "mpnn_metal.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -173,6 +175,54 @@ void ProteinMPNNEngine::load_weights(const std::string& cudw_path, const MpnnCon
     }
 }
 
+size_t ProteinMPNNEngine::arena_budget_bytes() const {
+    size_t max_buf = ctx_.max_buffer_length();
+    if (max_buf == 0) max_buf = 1ULL << 31;
+    size_t rec_ws = ctx_.recommended_working_set_bytes();
+    if (rec_ws == 0) rec_ws = max_buf;
+
+    size_t hard_cap = (max_buf / 8) * 7;
+    if (const char* env = std::getenv("VPROT_METAL_MAX_ARENA_BYTES")) {
+        char* end = nullptr;
+        unsigned long long parsed = std::strtoull(env, &end, 10);
+        if (end && end != env && parsed > 0) {
+            return std::min(static_cast<size_t>(parsed), hard_cap);
+        }
+    }
+    size_t budget = std::min(max_buf / 2, rec_ws / 3);
+    budget = std::max<size_t>(budget, 64ULL << 20);
+    return std::min(budget, hard_cap);
+}
+
+int ProteinMPNNEngine::choose_batch_chunk(int B,
+                                          size_t per_seq_dec_bytes,
+                                          size_t per_seq_f16_bytes,
+                                          size_t extra_per_seq_bytes) const {
+    if (B <= 1) return B;
+    constexpr size_t kDecPad = 262144;
+    constexpr size_t kF16Pad = 65536;
+    size_t max_buf = ctx_.max_buffer_length();
+    if (max_buf == 0) max_buf = 1ULL << 31;
+    size_t hard_single = (max_buf / 16) * 15;
+
+    size_t budget = arena_budget_bytes();
+    size_t fixed_pad = kDecPad + kF16Pad;
+    size_t avail = (budget > fixed_pad) ? (budget - fixed_pad) : 0;
+    size_t per_seq_total = per_seq_dec_bytes + per_seq_f16_bytes + extra_per_seq_bytes;
+
+    size_t max_b = static_cast<size_t>(B);
+    if (per_seq_total > 0) {
+        max_b = std::min(max_b, avail / per_seq_total);
+    }
+    if (per_seq_dec_bytes > 0 && hard_single > kDecPad) {
+        max_b = std::min(max_b, (hard_single - kDecPad) / per_seq_dec_bytes);
+    }
+    if (per_seq_f16_bytes > 0 && hard_single > kF16Pad) {
+        max_b = std::min(max_b, (hard_single - kF16Pad) / per_seq_f16_bytes);
+    }
+    return static_cast<int>(std::clamp<size_t>(max_b, 1, static_cast<size_t>(B)));
+}
+
 void ProteinMPNNEngine::ensure_enc_capacity(int L, int K) {
     if (L <= enc_cap_L_ && K <= enc_cap_K_) return;
     int H = cfg_.hidden_dim;
@@ -197,25 +247,33 @@ void ProteinMPNNEngine::ensure_enc_capacity(int L, int K) {
     enc_cap_K_ = K;
 }
 
-void ProteinMPNNEngine::ensure_dec_capacity(int B, int L, int K) {
-    if (B <= dec_cap_B_ && L <= dec_cap_L_ && K <= dec_cap_K_) return;
+void ProteinMPNNEngine::ensure_parallel_dec_capacity(int B, int L, int K) {
     int H = cfg_.hidden_dim;
     size_t BL = static_cast<size_t>(B) * L;
-    size_t BLK = BL * K;
+    size_t BLK = BL * std::max(K, 1);
     size_t scratch_floats =
-        BL * 6 +
-        BL * 21 * 3 +
-        BL * H * (cfg_.num_decoder_layers + 3) +
-        BLK * (4 * H) +
-        BLK * H * 2 +
-        BL * (4 * H) +
-        static_cast<size_t>(B) * H * 16 +
-        65536;
+        BL * (4 + 42 + 8 * static_cast<size_t>(H)) +
+        BLK * (6 * static_cast<size_t>(H)) +
+        8192;
     dec_arena_.reserve(scratch_floats * sizeof(float) + 262144);
-    f16_arena_.reserve(BLK * (4 * H) * sizeof(uint16_t) + 65536);
-    dec_cap_B_ = B;
-    dec_cap_L_ = L;
-    dec_cap_K_ = K;
+    if (cfg_.precision == PrecisionMode::Fast) {
+        f16_arena_.reserve(BLK * (4 * static_cast<size_t>(H)) * sizeof(uint16_t) + 65536);
+    }
+}
+
+void ProteinMPNNEngine::ensure_step_dec_capacity(int B, int L, int K) {
+    int H = cfg_.hidden_dim;
+    size_t BL = static_cast<size_t>(B) * L;
+    size_t BK = static_cast<size_t>(B) * std::max(K, 1);
+    size_t scratch_floats =
+        BL * (48 + static_cast<size_t>(cfg_.num_decoder_layers + 2) * H) +
+        BK * (6 * static_cast<size_t>(H)) +
+        static_cast<size_t>(B) * (8 * static_cast<size_t>(H) + 32) +
+        8192;
+    dec_arena_.reserve(scratch_floats * sizeof(float) + 262144);
+    if (cfg_.precision == PrecisionMode::Fast) {
+        f16_arena_.reserve(BK * (4 * static_cast<size_t>(H)) * sizeof(uint16_t) + 65536);
+    }
 }
 
 void ProteinMPNNEngine::run_linear(const MetalSlice& x,
@@ -413,10 +471,40 @@ void ProteinMPNNEngine::forward_log_probs(int B,
                                           const int32_t* S_host,
                                           const int32_t* decoding_order_host,
                                           float* out_log_probs_host) {
+    if (B <= 0 || enc_L_ <= 0) return;
+    int L = enc_L_;
+    int K = std::max(enc_K_, 1);
+    int H = cfg_.hidden_dim;
+    size_t per_b_dec =
+        (static_cast<size_t>(L) * (46 + 8 * static_cast<size_t>(H)) +
+         static_cast<size_t>(L) * K * (6 * static_cast<size_t>(H))) *
+        sizeof(float);
+    size_t per_b_f16 = (cfg_.precision == PrecisionMode::Fast)
+                           ? (static_cast<size_t>(L) * K * 4 * static_cast<size_t>(H) * sizeof(uint16_t))
+                           : 0;
+    int B_chunk = choose_batch_chunk(B, per_b_dec, per_b_f16);
+    size_t max_blk_b = static_cast<size_t>(INT_MAX / std::max(L * K, 1));
+    if (max_blk_b > 0 && static_cast<size_t>(B_chunk) > max_blk_b) {
+        B_chunk = static_cast<int>(max_blk_b);
+    }
+    for (int b0 = 0; b0 < B; b0 += B_chunk) {
+        int b_cur = std::min(B_chunk, B - b0);
+        size_t off = static_cast<size_t>(b0) * L;
+        forward_log_probs_chunk(b_cur,
+                                S_host + off,
+                                decoding_order_host + off,
+                                out_log_probs_host + off * 21);
+    }
+}
+
+void ProteinMPNNEngine::forward_log_probs_chunk(int B,
+                                                const int32_t* S_host,
+                                                const int32_t* decoding_order_host,
+                                                float* out_log_probs_host) {
     int L = enc_L_;
     int K = enc_K_;
     int H = cfg_.hidden_dim;
-    ensure_dec_capacity(B, L, K);
+    ensure_parallel_dec_capacity(B, L, K);
     dec_arena_.reset();
     f16_arena_.reset();
 
@@ -494,10 +582,47 @@ void ProteinMPNNEngine::sample_batched(int B,
                                        int32_t* out_S_host,
                                        float* out_probs_host,
                                        float* out_logits_host) {
+    if (B <= 0 || enc_L_ <= 0) return;
+    int L = enc_L_;
+    int K = std::max(enc_K_, 1);
+    int H = cfg_.hidden_dim;
+    size_t per_b_dec =
+        (static_cast<size_t>(L) * (48 + static_cast<size_t>(cfg_.num_decoder_layers + 2) * H) +
+         static_cast<size_t>(K) * 6 * static_cast<size_t>(H) +
+         8 * static_cast<size_t>(H) + 32) *
+        sizeof(float);
+    size_t per_b_f16 = (cfg_.precision == PrecisionMode::Fast)
+                           ? (static_cast<size_t>(K) * 4 * static_cast<size_t>(H) * sizeof(uint16_t))
+                           : 0;
+    int B_chunk = choose_batch_chunk(B, per_b_dec, per_b_f16);
+    for (int b0 = 0; b0 < B; b0 += B_chunk) {
+        int b_cur = std::min(B_chunk, B - b0);
+        size_t off = static_cast<size_t>(b0) * L;
+        sample_batched_chunk(b_cur,
+                             S_true_host + off,
+                             chain_mask_eff_host + off,
+                             decoding_order_host + off,
+                             opts,
+                             uniforms_host ? (uniforms_host + off) : nullptr,
+                             out_S_host + off,
+                             out_probs_host ? (out_probs_host + off * 21) : nullptr,
+                             out_logits_host ? (out_logits_host + off * 21) : nullptr);
+    }
+}
+
+void ProteinMPNNEngine::sample_batched_chunk(int B,
+                                             const int32_t* S_true_host,
+                                             const float* chain_mask_eff_host,
+                                             const int32_t* decoding_order_host,
+                                             const MpnnSampleOptions& opts,
+                                             const float* uniforms_host,
+                                             int32_t* out_S_host,
+                                             float* out_probs_host,
+                                             float* out_logits_host) {
     int L = enc_L_;
     int K = enc_K_;
     int H = cfg_.hidden_dim;
-    ensure_dec_capacity(B, L, K);
+    ensure_step_dec_capacity(B, L, K);
     dec_arena_.reset();
     f16_arena_.reset();
 
@@ -672,6 +797,85 @@ MultistateResult ProteinMPNNEngine::sample_multistate(
         }
     }
 
+    int max_est_K = 1;
+    size_t per_b_states_bytes = 0;
+    for (int s = 0; s < num_states; ++s) {
+        max_est_K = std::max(max_est_K, std::min(cfg_.top_k, states[s].L));
+        per_b_states_bytes +=
+            static_cast<size_t>(states[s].L) *
+            (3 * sizeof(int32_t) + static_cast<size_t>(n_dec + 2) * H * sizeof(float));
+    }
+    size_t per_b_dec =
+        (static_cast<size_t>(max_est_K) * 6 * static_cast<size_t>(H) +
+         8 * static_cast<size_t>(H) + 64 +
+         static_cast<size_t>(std::max(G, 1)) * 23) *
+        sizeof(float);
+    size_t per_b_f16 = (cfg_.precision == PrecisionMode::Fast)
+                           ? (static_cast<size_t>(max_est_K) * 4 * static_cast<size_t>(H) * sizeof(uint16_t))
+                           : 0;
+    int B_chunk = choose_batch_chunk(B, per_b_dec, per_b_f16, per_b_states_bytes);
+    if (B_chunk >= B) {
+        return sample_multistate_chunk(B, states, tied_groups, opts, group_order_host, uniforms_host);
+    }
+
+    MultistateResult combined;
+    combined.B = B;
+    combined.G = G;
+    combined.num_states = num_states;
+    combined.group_tokens.resize(static_cast<size_t>(B) * G);
+    combined.group_probs.resize(static_cast<size_t>(B) * G * 21);
+    combined.state_S.resize(num_states);
+    for (int s = 0; s < num_states; ++s) {
+        combined.state_S[s].resize(static_cast<size_t>(B) * states[s].L);
+    }
+    combined.state_scores.assign(num_states, std::vector<float>(B, 0.0f));
+    combined.combined_scores.assign(B, 0.0f);
+
+    for (int b0 = 0; b0 < B; b0 += B_chunk) {
+        int b_cur = std::min(B_chunk, B - b0);
+        size_t goff = static_cast<size_t>(b0) * G;
+        auto sub = sample_multistate_chunk(b_cur,
+                                           states,
+                                           tied_groups,
+                                           opts,
+                                           group_order_host ? (group_order_host + goff) : nullptr,
+                                           uniforms_host ? (uniforms_host + goff) : nullptr);
+        if (G > 0) {
+            std::memcpy(combined.group_tokens.data() + goff,
+                        sub.group_tokens.data(),
+                        static_cast<size_t>(b_cur) * G * sizeof(int32_t));
+            std::memcpy(combined.group_probs.data() + goff * 21,
+                        sub.group_probs.data(),
+                        static_cast<size_t>(b_cur) * G * 21 * sizeof(float));
+        }
+        for (int s = 0; s < num_states; ++s) {
+            size_t soff = static_cast<size_t>(b0) * states[s].L;
+            std::memcpy(combined.state_S[s].data() + soff,
+                        sub.state_S[s].data(),
+                        static_cast<size_t>(b_cur) * states[s].L * sizeof(int32_t));
+            std::memcpy(combined.state_scores[s].data() + b0,
+                        sub.state_scores[s].data(),
+                        static_cast<size_t>(b_cur) * sizeof(float));
+        }
+        std::memcpy(combined.combined_scores.data() + b0,
+                    sub.combined_scores.data(),
+                    static_cast<size_t>(b_cur) * sizeof(float));
+    }
+    return combined;
+}
+
+MultistateResult ProteinMPNNEngine::sample_multistate_chunk(
+    int B,
+    const std::vector<MultistateBackbone>& states,
+    const std::vector<std::vector<int32_t>>& tied_groups,
+    const MpnnSampleOptions& opts,
+    const int32_t* group_order_host,
+    const float* uniforms_host) {
+    int num_states = static_cast<int>(states.size());
+    int G = static_cast<int>(tied_groups.size());
+    int H = cfg_.hidden_dim;
+    int n_dec = cfg_.num_decoder_layers;
+
     std::vector<int> active_orig_gids;
     std::vector<std::vector<int32_t>> active_groups;
     std::vector<uint8_t> is_active_gid(G, 0);
@@ -789,13 +993,18 @@ MultistateResult ProteinMPNNEngine::sample_multistate(
         }
     }
 
-    int max_L = 1;
-    for (int s = 0; s < num_states; ++s) max_L = std::max(max_L, owned[s].L);
-    ensure_dec_capacity(B, max_L, std::max(max_K, 1));
+    int max_BK = B * std::max(max_K, 1);
+    size_t multistate_floats =
+        static_cast<size_t>(max_BK) * (6 * static_cast<size_t>(H)) +
+        static_cast<size_t>(B) * (8 * static_cast<size_t>(H) + 64) +
+        static_cast<size_t>(B) * static_cast<size_t>(std::max(G_act, 1)) * 23 +
+        8192;
+    dec_arena_.reserve(multistate_floats * sizeof(float) + 262144);
+    if (cfg_.precision == PrecisionMode::Fast) {
+        f16_arena_.reserve(static_cast<size_t>(max_BK) * (4 * static_cast<size_t>(H)) * sizeof(uint16_t) + 65536);
+    }
     dec_arena_.reset();
     f16_arena_.reset();
-
-    int max_BK = B * std::max(max_K, 1);
     auto d_hEV_t = dec_arena_.alloc<float>(static_cast<size_t>(max_BK) * 4 * H);
     auto d_msg1 = dec_arena_.alloc<float>(static_cast<size_t>(max_BK) * H);
     auto d_msg2 = dec_arena_.alloc<float>(static_cast<size_t>(max_BK) * H);

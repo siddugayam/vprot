@@ -170,6 +170,12 @@ void MetalArena::reserve(size_t min_bytes) {
     if (aligned <= buf_.bytes && buf_.valid()) return;
     size_t target = std::max(aligned, buf_.bytes * 2);
     if (target < 4096) target = 4096;
+    @autoreleasepool {
+        size_t max_buf = static_cast<size_t>([shared_device() maxBufferLength]);
+        if (max_buf > 0 && aligned <= max_buf && target > max_buf) {
+            target = (max_buf / kAlign) * kAlign;
+        }
+    }
     buf_.allocate(target);
     used_ = 0;
 }
@@ -795,6 +801,18 @@ void MetalContext::linear(int M, int N, int K,
 std::string MetalContext::device_name() const {
     @autoreleasepool {
         return std::string([[impl_->device name] UTF8String]);
+    }
+}
+
+size_t MetalContext::max_buffer_length() const {
+    @autoreleasepool {
+        return static_cast<size_t>([impl_->device maxBufferLength]);
+    }
+}
+
+size_t MetalContext::recommended_working_set_bytes() const {
+    @autoreleasepool {
+        return static_cast<size_t>([impl_->device recommendedMaxWorkingSetSize]);
     }
 }
 
