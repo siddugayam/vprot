@@ -243,14 +243,17 @@ if [[ "${FROM_SOURCE}" != "1" ]]; then
   [[ "${BUILD_CF_AF2}" == "1" ]] && fetch_args+=(--with-cf-af2)
   [[ "${BUILD_VPROT_BINS}" == "1" || "${BUILD_CF_AF3}" == "1" ]] && fetch_args+=(--with-vprot-bins)
   if "${PYTHON_BIN}" "${ROOT}/vprot/_build/fetch_prebuilt.py" "${fetch_args[@]}"; then
-    echo "=== Prebuilt installation complete ==="
-    echo "Verify with: cudesign info && cudesign engines"
-    exit 0
-  fi
-  if [[ "${PREBUILT_ONLY}" == "1" ]]; then
+    if [[ "${PREBUILT_ONLY}" == "1" || "${BUILD_CF_EF2}" != "1" || -x "${ROOT}/third_party/colabfold-cuda/cf-ef2" ]]; then
+      echo "=== Prebuilt installation complete ==="
+      echo "Verify with: cudesign info && cudesign engines"
+      exit 0
+    fi
+    echo "Prebuilt binaries installed; continuing local build for cf-ef2..."
+  elif [[ "${PREBUILT_ONLY}" == "1" ]]; then
     fail "Could not fetch prebuilt binaries and --prebuilt-only was set."
+  else
+    echo "Falling back to local source compilation..."
   fi
-  echo "Falling back to local source compilation..."
 fi
 
 [[ -n "${CMAKE_BIN}" ]] || fail "cmake not found on PATH. Install CMake >= 3.24 or set CMAKE_BIN."
@@ -278,26 +281,58 @@ echo "=== Building vprot.design.bindcraft2._core (python: ${PYTHON_BIN}, CUDA ar
 rm -f "${ROOT}/vprot/design/bindcraft2/_core.srchash"
 ls -lh "${ROOT}"/vprot/design/bindcraft2/_core*.so
 
+if [[ -f "${ROOT}/vprot/design/af2ig/csrc/CMakeLists.txt" ]]; then
+  echo "=== Building vprot.design.af2ig._core_af2ig (python: ${PYTHON_BIN}, CUDA archs: ${ARCHS}) ==="
+  "${CMAKE_BIN}" -S "${ROOT}/vprot/design/af2ig/csrc" -B "${ROOT}/build_af2ig" \
+    -DPython_EXECUTABLE="${PYTHON_BIN}" \
+    -DCMAKE_CUDA_ARCHITECTURES="${ARCHS}"
+  "${CMAKE_BIN}" --build "${ROOT}/build_af2ig" -j"${BC2_BUILD_JOBS:-$(nproc)}"
+  ls -lh "${ROOT}"/vprot/design/af2ig/_core_af2ig*.so
+fi
+
+if [[ "${BUILD_VPROT_BINS}" != "1" && -f "${ROOT}/csrc/cuda/mosaic/CMakeLists.txt" ]]; then
+  echo "=== Building vprot.design.mosaic._core (python: ${PYTHON_BIN}, CUDA archs: ${ARCHS}) ==="
+  "${CMAKE_BIN}" -S "${ROOT}/csrc/cuda/mosaic" -B "${ROOT}/build_mosaic_ffi" \
+    -DVPROT_MOSAIC_BUILD_FFI=ON \
+    -DPython_EXECUTABLE="${PYTHON_BIN}" \
+    -DPython3_EXECUTABLE="${PYTHON_BIN}" \
+    -DCMAKE_CUDA_ARCHITECTURES="${ARCHS}"
+  "${CMAKE_BIN}" --build "${ROOT}/build_mosaic_ffi" --target _core -j"${BC2_BUILD_JOBS:-$(nproc)}"
+  ls -lh "${ROOT}"/vprot/design/mosaic/_core*.so
+fi
+
+if [[ "${BUILD_CF_AF2}" == "1" || "${BUILD_CF_AF3}" == "1" || "${BUILD_CF_EF2}" == "1" ]]; then
+  echo "=== Building colabfold-cuda featurisers ==="
+  bash "${ROOT}/third_party/colabfold-cuda/build.sh" featurise
+fi
+
 if [[ "${BUILD_CF_AF2}" == "1" ]]; then
   cf_archs="${ARCHS//;/ }"
-  echo "=== Building colabfold-cuda featurise + cf-af2 (archs: ${cf_archs}) ==="
-  bash "${ROOT}/third_party/colabfold-cuda/build.sh" featurise
+  echo "=== Building colabfold-cuda cf-af2 (archs: ${cf_archs}) ==="
   bash "${ROOT}/third_party/colabfold-cuda/build.sh" --archs="${cf_archs}" af2
   rm -f "${ROOT}/third_party/colabfold-cuda/cf-af2.srchash"
 fi
 
 if [[ "${BUILD_CF_AF3}" == "1" ]]; then
   cf_archs="${ARCHS//;/ }"
-  echo "=== Building colabfold-cuda cf-af3 + af3-featurise (archs: ${cf_archs}) ==="
-  bash "${ROOT}/third_party/colabfold-cuda/build.sh" featurise
+  echo "=== Building colabfold-cuda cf-af3 (archs: ${cf_archs}) ==="
   bash "${ROOT}/third_party/colabfold-cuda/build.sh" --archs="${cf_archs}" af3
 fi
 
+if [[ "${BUILD_CF_EF2}" == "1" ]]; then
+  cf_archs="${ARCHS//;/ }"
+  echo "=== Building colabfold-cuda cf-ef2 (archs: ${cf_archs}) ==="
+  bash "${ROOT}/third_party/colabfold-cuda/build.sh" --archs="${cf_archs}" ef2
+fi
+
 if [[ "${BUILD_VPROT_BINS}" == "1" ]]; then
-  echo "=== Building standalone cuDesign CUDA binaries (archs: ${ARCHS}) ==="
+  echo "=== Building standalone cuDesign CUDA binaries + mosaic._core (archs: ${ARCHS}) ==="
   "${CMAKE_BIN}" -S "${ROOT}" -B "${ROOT}/build" \
     -DCMAKE_CUDA_ARCHITECTURES="${ARCHS}" \
-    -DVPROT_STATIC_CUDART=ON
+    -DVPROT_STATIC_CUDART=ON \
+    -DVPROT_BUILD_PYTHON=ON \
+    -DPython_EXECUTABLE="${PYTHON_BIN}" \
+    -DPython3_EXECUTABLE="${PYTHON_BIN}"
   "${CMAKE_BIN}" --build "${ROOT}/build" -j"${BC2_BUILD_JOBS:-$(nproc)}"
   rm -f "${ROOT}/build/.vprot-bins.srchash"
 fi

@@ -238,7 +238,15 @@ def discover_nvidia_lib_dirs() -> list[str]:
 
     dirs: list[str] = []
     seen: set[str] = set()
-    for pkg in ("nvidia.cublas", "nvidia.cuda_runtime", "nvidia.cudnn", "nvidia.cusolver", "nvidia.cusparse"):
+    for pkg in (
+        "nvidia.cublas",
+        "nvidia.cuda_runtime",
+        "nvidia.cudnn",
+        "nvidia.curand",
+        "nvidia.cusolver",
+        "nvidia.cusparse",
+        "nvidia.nvjitlink",
+    ):
         try:
             spec = importlib.util.find_spec(pkg)
         except Exception:

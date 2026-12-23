@@ -16,9 +16,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _SOURCE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("csrc", ("CMakeLists.txt", "*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")),
+    ("vprot/design/af2ig/csrc", ("CMakeLists.txt", "*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")),
     ("third_party/colabfold-cuda/grad", ("*.cuh", "*.cu", "*.h")),
     ("third_party/colabfold-cuda/af2/src", ("*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")),
     ("third_party/colabfold-cuda/af3/src", ("*.cuh", "*.hpp", "*.h")),
+    ("third_party/colabfold-cuda/ef2/src", ("*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")),
     ("third_party/colabfold-cuda/cpp/featurise", ("*.cpp", "*.hpp", "*.h", "CMakeLists.txt")),
     ("third_party/colabfold-cuda/omm/relax", ("*.cpp", "*.hpp", "*.h", "*.cu", "*.cuh")),
 )

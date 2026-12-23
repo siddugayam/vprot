@@ -498,3 +498,48 @@ def test_no_hardcoded_local_or_cluster_paths() -> None:
             break
 
     assert not hits, "Hardcoded local/cluster paths or hostnames found in tracked files:\n" + "\n".join(hits)
+
+
+def test_discover_nvidia_lib_dirs_includes_curand_and_nvjitlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    from vprot.runtime import discover_nvidia_lib_dirs
+
+    expected_pkgs = (
+        "nvidia.cublas",
+        "nvidia.cuda_runtime",
+        "nvidia.cudnn",
+        "nvidia.curand",
+        "nvidia.cusolver",
+        "nvidia.cusparse",
+        "nvidia.nvjitlink",
+    )
+    pkg_dirs: dict[str, Path] = {}
+    for pkg in expected_pkgs:
+        p = tmp_path / pkg.replace(".", "_")
+        (p / "lib").mkdir(parents=True)
+        pkg_dirs[pkg] = p
+
+    def fake_find_spec(name: str):
+        if name not in pkg_dirs:
+            return None
+        return types.SimpleNamespace(submodule_search_locations=[str(pkg_dirs[name])])
+
+    monkeypatch.setattr("importlib.util.find_spec", fake_find_spec)
+    found = discover_nvidia_lib_dirs()
+    assert found == [str(pkg_dirs[pkg] / "lib") for pkg in expected_pkgs]
+
+
+def test_build_ext_linux_cuda_wires_v03_targets() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "vprot" / "_build" / "build_ext.sh"
+    res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    txt = script.read_text(encoding="utf-8")
+    # Linux CUDA section follows the `third_party/colabfold-cuda/grad/af2.cuh` guard
+    linux_cuda_section = txt.split("third_party/colabfold-cuda/grad/af2.cuh", 1)[1]
+    assert "vprot/design/af2ig/csrc" in linux_cuda_section
+    assert "csrc/cuda/mosaic" in linux_cuda_section
+    assert "-DVPROT_BUILD_PYTHON=ON" in linux_cuda_section
+    assert 'BUILD_CF_EF2}" == "1"' in linux_cuda_section
+    assert ' ef2' in linux_cuda_section
+
