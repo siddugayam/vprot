@@ -4,6 +4,8 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import json
+import os
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,6 +27,27 @@ def _is_loopback_host(host: str | None) -> bool:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
         return False
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """Stdlib `HTTPConnection` bound to a local `AF_UNIX` domain socket."""
+
+    def __init__(self, unix_socket: str, timeout: float = 300.0) -> None:
+        super().__init__("localhost", port=80, timeout=timeout)
+        self._unix_socket = unix_socket
+
+    def connect(self) -> None:
+        if not hasattr(socket, "AF_UNIX"):
+            raise RuntimeError("Unix domain sockets are not supported on this platform")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+            sock.settimeout(self.timeout)
+        try:
+            sock.connect(self._unix_socket)
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
 
 
 class VProtClientError(RuntimeError):
@@ -52,17 +75,40 @@ class VProtClient:
         *,
         timeout_s: float = 300.0,
         api_key: str | None = None,
+        api_key_file: str | Path | None = None,
+        unix_socket: str | Path | None = None,
     ) -> None:
+        resolved_uds: Path | None = Path(unix_socket).expanduser() if unix_socket is not None else None
+        if base_url.startswith(("unix://", "http+unix://")):
+            parsed_u = urllib.parse.urlsplit(base_url)
+            raw_sock = urllib.parse.unquote(parsed_u.netloc + parsed_u.path) if parsed_u.netloc else parsed_u.path
+            if not raw_sock:
+                raise ValueError(f"Unix socket URL must specify a socket path, got {base_url!r}")
+            resolved_uds = Path(raw_sock).expanduser()
+            base_url = "http://localhost"
+
         parsed = urllib.parse.urlsplit(base_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"base_url must use http:// or https:// scheme, got {base_url!r}")
+            raise ValueError(f"base_url must use http://, https://, or unix:// scheme, got {base_url!r}")
         self.base_url = base_url.rstrip("/")
+        self.unix_socket: Path | None = resolved_uds
         self.timeout_s = float(timeout_s)
-        self.api_key = api_key
+        if api_key is not None and api_key_file is not None:
+            raise ValueError("Pass either api_key or api_key_file, not both")
+        if api_key is not None:
+            self.api_key: str | None = api_key
+        elif api_key_file is not None:
+            tok = Path(api_key_file).expanduser().read_text(encoding="utf-8").strip()
+            if not tok:
+                raise ValueError(f"api_key_file is empty: {api_key_file}")
+            self.api_key = tok
+        else:
+            env_tok = os.environ.get("VPROT_API_KEY", "").strip()
+            self.api_key = env_tok or None
         # A local `vprot serve` must never be reached through HTTP(S)_PROXY: cluster login
         # nodes often export a proxy without NO_PROXY, which breaks or leaks loopback calls.
         # `stream_post` already connects directly, so this keeps both paths consistent.
-        if _is_loopback_host(parsed.hostname):
+        if self.unix_socket is not None or _is_loopback_host(parsed.hostname):
             self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         else:
             self._opener = urllib.request.build_opener()
@@ -90,11 +136,30 @@ class VProtClient:
         *,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        url = f"{self.base_url}{path}"
         data = json.dumps(payload, allow_nan=False).encode("utf-8") if payload is not None else None
+        eff_timeout = timeout_s or self.timeout_s
+        if self.unix_socket is not None:
+            conn = _UnixHTTPConnection(str(self.unix_socket), timeout=eff_timeout)
+            try:
+                conn.request(method, path, body=data, headers=self._headers())
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", errors="replace")
+                if not (200 <= resp.status < 300):
+                    try:
+                        parsed_err = json.loads(raw)
+                        msg = str(parsed_err.get("error", raw)) if isinstance(parsed_err, dict) else raw
+                    except json.JSONDecodeError:
+                        parsed_err = raw
+                        msg = raw or f"HTTP {resp.status}"
+                    raise VProtClientError(int(resp.status), msg, parsed_err)
+                return json.loads(raw) if raw.strip() else {}
+            finally:
+                conn.close()
+
+        url = f"{self.base_url}{path}"
         req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
         try:
-            with self._opener.open(req, timeout=timeout_s or self.timeout_s) as resp:
+            with self._opener.open(req, timeout=eff_timeout) as resp:
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
@@ -116,10 +181,14 @@ class VProtClient:
     ) -> Iterator[dict[str, Any]]:
         """POST with `stream=True` and yield parsed Server-Sent Events `{"event": ..., "data": ...}`."""
         parsed_url = urllib.parse.urlsplit(f"{self.base_url}{path}")
-        host = parsed_url.hostname or "127.0.0.1"
-        port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
-        conn_cls = http.client.HTTPSConnection if parsed_url.scheme == "https" else http.client.HTTPConnection
-        conn = conn_cls(host, port, timeout=timeout_s or self.timeout_s)
+        eff_timeout = timeout_s or self.timeout_s
+        if self.unix_socket is not None:
+            conn: http.client.HTTPConnection = _UnixHTTPConnection(str(self.unix_socket), timeout=eff_timeout)
+        else:
+            host = parsed_url.hostname or "127.0.0.1"
+            port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+            conn_cls = http.client.HTTPSConnection if parsed_url.scheme == "https" else http.client.HTTPConnection
+            conn = conn_cls(host, port, timeout=eff_timeout)
         try:
             body_obj = dict(payload)
             body_obj["stream"] = True

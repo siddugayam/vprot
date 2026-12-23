@@ -5,9 +5,14 @@ import asyncio
 import hmac
 import ipaddress
 import json
+import os
 import re
+import secrets
 import signal
+import socket
+import stat
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -24,7 +29,14 @@ from vprot.serve.batcher import (
     estimate_sequences_length,
 )
 from vprot.serve.vram_manager import ModelPool, VramBudgetError, resolve_model_name
-from vprot.serve.workers import CF_AF3_MODEL_DIALECTS, WorkerError, build_default_worker_factory
+from vprot.serve.workers import (
+    CF_AF3_MODEL_DIALECTS,
+    WorkerError,
+    build_default_worker_factory,
+    ensure_private_work_dir,
+)
+
+_UMASK_LOCK = threading.Lock()
 
 _SEQUENCE_FOLD_MODELS: frozenset[str] = frozenset(
     (*CF_AF3_MODEL_DIALECTS.keys(), "vprot-af2", "vprot-esmfold2")
@@ -195,6 +207,9 @@ class ServeConfig:
     work_root: Path | None = None
     request_timeout_s: float = 600.0
     api_key: str | None = None
+    api_key_file: Path | None = None
+    auto_api_key: bool = False
+    unix_socket: Path | None = None
     allow_read_roots: list[Path] = field(default_factory=list)
     allow_write_roots: list[Path] = field(default_factory=list)
     cors_allow_origin: str | None = None
@@ -259,6 +274,66 @@ def _build_openapi_spec() -> dict[str, Any]:
     }
 
 
+def _write_private_key_file(key_path: Path, token: str) -> Path:
+    """Atomically write `token` to `key_path` with mode 0600 inside a private parent directory."""
+    target = Path(key_path).expanduser()
+    if os.name != "nt" and target.is_symlink():
+        raise PermissionError(f"Refusing symlinked api_key_file: {target}")
+    parent = target.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(parent, 0o700)
+    tmp_path = parent / f".{target.name}.{uuid.uuid4().hex[:10]}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(token + "\n")
+        os.replace(tmp_path, target)
+        if os.name != "nt":
+            os.chmod(target, 0o600)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _resolve_server_api_key(config: ServeConfig) -> tuple[str | None, Path | None]:
+    """Resolve active Bearer token and optional on-disk key file from `ServeConfig` and environment."""
+    if config.auto_api_key and config.api_key:
+        raise ValueError("Cannot combine api_key and auto_api_key")
+    if config.api_key and config.api_key_file is not None:
+        raise ValueError("Pass either api_key or api_key_file, not both (or combine auto_api_key with api_key_file)")
+
+    if config.auto_api_key:
+        token = secrets.token_urlsafe(32)
+        key_dest = (
+            Path(config.api_key_file).expanduser()
+            if config.api_key_file is not None
+            else (ensure_private_work_dir(config.work_root) / "api.key")
+        )
+        written = _write_private_key_file(key_dest, token)
+        return token, written
+
+    if config.api_key:
+        return config.api_key, None
+
+    if config.api_key_file is not None:
+        kp = Path(config.api_key_file).expanduser()
+        if not kp.is_file():
+            raise FileNotFoundError(f"api_key_file does not exist: {kp}")
+        tok = kp.read_text(encoding="utf-8").strip()
+        if not tok:
+            raise ValueError(f"api_key_file is empty: {kp}")
+        return tok, kp
+
+    env_tok = os.environ.get("VPROT_API_KEY", "").strip()
+    return (env_tok or None), None
+
+
 class _PathPolicyError(PermissionError):
     """Raised when a client-supplied path violates configured filesystem containment roots."""
 
@@ -293,8 +368,10 @@ class VProtServer:
         self._server: asyncio.AbstractServer | None = None
         self._conn_sem = asyncio.Semaphore(max(1, int(self.config.max_connections)))
         self._gpu_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self._api_key, self.api_key_path = _resolve_server_api_key(self.config)
         self.bound_host: str = self.config.host
         self.bound_port: int = self.config.port
+        self.bound_unix_socket: Path | None = None
         self.started_at: float = 0.0
         self._req_total: int = 0
         self._err_total: int = 0
@@ -303,7 +380,11 @@ class VProtServer:
 
         self._read_roots = [Path(r).resolve() for r in self.config.allow_read_roots]
         self._write_roots = [Path(r).resolve() for r in self.config.allow_write_roots]
-        self._enforce_host_header = _is_loopback_host(self.config.host) or bool(self.config.allowed_hosts)
+        self._enforce_host_header = (
+            (self.config.unix_socket is not None)
+            or _is_loopback_host(self.config.host)
+            or bool(self.config.allowed_hosts)
+        )
         self._allowed_host_names = {n for h in self.config.allowed_hosts if (n := _normalize_allowed_host(h))}
 
     def _is_origin_allowed(self, origin_hdr: str) -> bool:
@@ -366,16 +447,74 @@ class VProtServer:
                 if m_clean:
                     await self.pool.load(m_clean)
 
-            self._server = await asyncio.start_server(
-                self._handle_connection,
-                host=self.config.host,
-                port=self.config.port,
-            )
-            socks = self._server.sockets
-            if socks:
-                addr = socks[0].getsockname()
-                self.bound_host = str(addr[0])
-                self.bound_port = int(addr[1])
+            if self.config.unix_socket is not None:
+                if not hasattr(asyncio, "start_unix_server") or not hasattr(socket, "AF_UNIX"):
+                    raise RuntimeError("Unix domain sockets are not supported on this platform")
+                sock_path = Path(self.config.unix_socket).expanduser()
+                if not sock_path.parent.exists():
+                    sock_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                    if os.name != "nt":
+                        os.chmod(sock_path.parent, 0o700)
+                if sock_path.exists() or sock_path.is_symlink():
+                    st = sock_path.lstat()
+                    if not stat.S_ISSOCK(st.st_mode):
+                        raise FileExistsError(f"Refusing to overwrite non-socket file at unix_socket={sock_path}")
+                    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        probe.settimeout(0.5)
+                        probe.connect(str(sock_path))
+                    except ConnectionRefusedError:
+                        sock_path.unlink(missing_ok=True)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise OSError(f"Unix socket {sock_path} is already in use by a running server")
+                    finally:
+                        probe.close()
+
+                raw_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    with _UMASK_LOCK:
+                        old_umask = os.umask(0o177)
+                        try:
+                            raw_sock.bind(str(sock_path))
+                        except OSError as exc:
+                            if "AF_UNIX path too long" in str(exc):
+                                raise OSError(
+                                    f"Unix socket path {str(sock_path)!r} exceeds OS AF_UNIX length limit; "
+                                    "choose a shorter path such as /tmp/vprot-$UID/serve.sock"
+                                ) from exc
+                            raise
+                        finally:
+                            os.umask(old_umask)
+                    if os.name != "nt":
+                        os.chmod(sock_path, 0o600)
+                    raw_sock.listen(max(128, int(self.config.max_connections)))
+                    raw_sock.setblocking(False)
+                    self._server = await asyncio.start_unix_server(self._handle_connection, sock=raw_sock)
+                    self.bound_unix_socket = sock_path
+                    self.bound_host = f"unix:{sock_path}"
+                    self.bound_port = 0
+                except BaseException:
+                    raw_sock.close()
+                    if self.bound_unix_socket is None:
+                        try:
+                            if sock_path.exists() and stat.S_ISSOCK(sock_path.lstat().st_mode):
+                                sock_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
+            else:
+                self._server = await asyncio.start_server(
+                    self._handle_connection,
+                    host=self.config.host,
+                    port=self.config.port,
+                )
+                socks = self._server.sockets
+                if socks:
+                    addr = socks[0].getsockname()
+                    self.bound_host = str(addr[0])
+                    self.bound_port = int(addr[1])
         except BaseException:
             await self.stop()
             raise
@@ -385,6 +524,14 @@ class VProtServer:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        if self.bound_unix_socket is not None:
+            sock_p = self.bound_unix_socket
+            self.bound_unix_socket = None
+            try:
+                if sock_p.exists() and stat.S_ISSOCK(sock_p.lstat().st_mode):
+                    sock_p.unlink(missing_ok=True)
+            except OSError:
+                pass
         await self.batcher.shutdown()
         await self.pool.shutdown_all()
 
@@ -398,10 +545,16 @@ class VProtServer:
                 loop.add_signal_handler(sig, stop_ev.set)
             except NotImplementedError:
                 pass
+        endpoint_str = (
+            f"unix://{self.bound_unix_socket}"
+            if self.bound_unix_socket is not None
+            else f"http://{self.bound_host}:{self.bound_port}"
+        )
+        key_note = f", api_key_file={self.api_key_path}" if self.api_key_path is not None else ""
         print(
-            f"[vprot serve] Listening on http://{self.bound_host}:{self.bound_port} "
+            f"[vprot serve] Listening on {endpoint_str} "
             f"(budget={self.pool.vram_budget_mb:.0f}/{self.pool.total_vram_mb:.0f} MiB, "
-            f"batch_wait={self.config.batch_wait_ms:.0f}ms, max_batch={self.config.max_batch_size})",
+            f"batch_wait={self.config.batch_wait_ms:.0f}ms, max_batch={self.config.max_batch_size}{key_note})",
             flush=True,
         )
         try:
@@ -507,10 +660,9 @@ class VProtServer:
                 score_pdb_path = Path(out_path)
                 cleanup = False
             else:
-                wroot = self.config.work_root or (Path.cwd() / "tmp" / "vprot_serve")
+                wroot = ensure_private_work_dir(self.config.work_root)
 
                 def _write_tmp(txt: str) -> Path:
-                    wroot.mkdir(parents=True, exist_ok=True)
                     tf = tempfile.NamedTemporaryFile(
                         mode="w", suffix=".pdb", dir=str(wroot), delete=False, encoding="utf-8"
                     )
@@ -1090,8 +1242,7 @@ class VProtServer:
             if out_dir:
                 out_dir = self._validate_write_path(out_dir, "out_dir")
             else:
-                wroot = self.config.work_root or (Path.cwd() / "tmp" / "vprot_serve" / "complexa")
-                wroot.mkdir(parents=True, exist_ok=True)
+                wroot = ensure_private_work_dir(self.config.work_root, "complexa")
                 out_dir = str(wroot / f"complexa_{uuid.uuid4().hex[:8]}")
 
             if op == "decode":
@@ -1275,8 +1426,7 @@ class VProtServer:
             if out_dir:
                 out_dir = self._validate_write_path(out_dir, "out_dir")
             else:
-                wroot = self.config.work_root or (Path.cwd() / "tmp" / "vprot_serve" / "pxdesign")
-                wroot.mkdir(parents=True, exist_ok=True)
+                wroot = ensure_private_work_dir(self.config.work_root, "pxdesign")
                 out_dir = str(wroot / f"pxdesign_{uuid.uuid4().hex[:8]}")
 
             num_designs = int(body.get("num_designs", 1))
@@ -1407,8 +1557,7 @@ class VProtServer:
         if out_dir_raw:
             out_dir = Path(self._validate_write_path(out_dir_raw, "out_dir"))
         else:
-            wroot = self.config.work_root or (Path.cwd() / "tmp" / "vprot_serve" / "designs")
-            wroot.mkdir(parents=True, exist_ok=True)
+            wroot = ensure_private_work_dir(self.config.work_root, "designs")
             out_dir = wroot / f"{canonical_eng}_{uuid.uuid4().hex[:8]}"
 
         kwargs: dict[str, Any] = {}
@@ -1602,7 +1751,7 @@ class VProtServer:
         return "other"
 
     def _check_auth(self, headers: dict[str, str], path: str) -> bool:
-        if not self.config.api_key:
+        if not self._api_key:
             return True
         if path == "/health":
             return True
@@ -1610,7 +1759,7 @@ class VProtServer:
         if not auth.startswith("Bearer "):
             return False
         token = auth[len("Bearer ") :].strip()
-        return hmac.compare_digest(token, self.config.api_key)
+        return hmac.compare_digest(token, self._api_key)
 
     async def _handle_connection(
         self,

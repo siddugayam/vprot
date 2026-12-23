@@ -31,6 +31,31 @@ from vprot.runtime import native_library_env
 from vprot.serve.vram_manager import DEFAULT_MODEL_SPECS
 
 # Canonical `vprot-*` model name -> `cf-af3 --model=<dialect>` mapping.
+def ensure_private_work_dir(work_root: Path | None, *subdirs: str) -> Path:
+    """Create and return a 0700-isolated runtime directory for `vprot serve`."""
+    root = Path(work_root).expanduser() if work_root is not None else (Path.cwd() / "tmp" / "vprot_serve")
+    if os.name != "nt" and root.is_symlink():
+        raise PermissionError(f"Refusing symlinked work_root directory: {root}")
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if os.name != "nt":
+        st = root.lstat()
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise PermissionError(
+                f"work_root {root} is owned by uid {st.st_uid}, expected current uid {os.geteuid()}"
+            )
+        os.chmod(root, 0o700)
+    cur = root
+    for sub in subdirs:
+        cur = cur / sub
+        if os.name != "nt" and cur.is_symlink():
+            raise PermissionError(f"Refusing symlinked work subdirectory: {cur}")
+        cur.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(cur, 0o700)
+    return cur
+
+
+# Canonical `vprot-*` model name -> `cf-af3 --model=<dialect>` mapping.
 CF_AF3_MODEL_DIALECTS: dict[str, str] = {
     "vprot-af3": "af3",
     "vprot-boltz2": "boltz2",
@@ -344,8 +369,7 @@ class CfAf3DialectWorker:
     async def start(self) -> dict[str, Any]:
         if self.is_running:
             return {"event": "ready", "model": self.model_name, "dialect": self.dialect}
-        base_tmp = self._work_root or (Path.cwd() / "tmp" / "vprot_serve")
-        base_tmp.mkdir(parents=True, exist_ok=True)
+        base_tmp = ensure_private_work_dir(self._work_root)
         tmp_dir = Path(tempfile.mkdtemp(prefix=f"{self.dialect}_serve_", dir=str(base_tmp)))
         srv = self._make_server(tmp_dir / "ipc")
         try:
@@ -784,8 +808,7 @@ class EsmFold2Worker:
     async def start(self) -> dict[str, Any]:
         if self.is_running:
             return {"event": "ready", "model": self.model_name, "variant": self.variant}
-        base_tmp = self._work_root or (Path.cwd() / "tmp" / "vprot_serve")
-        base_tmp.mkdir(parents=True, exist_ok=True)
+        base_tmp = ensure_private_work_dir(self._work_root)
         tmp_dir = Path(tempfile.mkdtemp(prefix="ef2_serve_", dir=str(base_tmp)))
         try:
             await asyncio.to_thread(self._start_sync, tmp_dir / "ipc")
@@ -954,8 +977,7 @@ class Af2Worker:
                 raise WorkerError("af2 fold requires at least one protein sequence")
             model_ckpt = str(payload.get("checkpoint", self.model_name_af2))
             num_recycles = int(payload.get("recycles", 3))
-            base_tmp = self._work_root or (Path.cwd() / "tmp" / "vprot_serve")
-            base_tmp.mkdir(parents=True, exist_ok=True)
+            base_tmp = ensure_private_work_dir(self._work_root)
             user_out = payload.get("out_path")
             out_pdb = Path(user_out) if user_out else (base_tmp / f"af2_{uuid.uuid4().hex[:8]}.pdb")
             try:

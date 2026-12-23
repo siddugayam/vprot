@@ -855,3 +855,141 @@ def test_serve_host_header_guard_blocks_dns_rebinding() -> None:
     # Non-loopback binds (already expected to use --api-key) do not enforce Host names by default.
     srv_cfg = VProtServer(ServeConfig(host="0.0.0.0", port=0), worker_factory=lambda n: MockWorker(n))
     assert srv_cfg._enforce_host_header is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions and AF_UNIX sockets")
+def test_private_work_dir_0700_and_auto_api_key_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import stat
+    from vprot.serve.workers import ensure_private_work_dir
+
+    monkeypatch.delenv("VPROT_API_KEY", raising=False)
+
+    # Pre-existing permissive 0755 work_root is tightened to 0700 and rejects symlinks
+    wroot = tmp_path / "shared_tmp"
+    wroot.mkdir(mode=0o755)
+    os.chmod(wroot, 0o755)
+    sub = ensure_private_work_dir(wroot, "designs")
+    assert stat.S_IMODE(wroot.lstat().st_mode) == 0o700
+    assert stat.S_IMODE(sub.lstat().st_mode) == 0o700
+
+    sym = tmp_path / "symlink_root"
+    sym.symlink_to(wroot)
+    with pytest.raises(PermissionError, match="symlink"):
+        ensure_private_work_dir(sym)
+
+    # auto_api_key writes a 0600 key file and gates non-/health endpoints via VProtClient(api_key_file=...)
+    key_file = tmp_path / "keys" / "serve.key"
+    srv, port, stop = _start_mock_server(work_root=wroot, auto_api_key=True, api_key_file=key_file)
+    try:
+        assert key_file.is_file()
+        assert stat.S_IMODE(key_file.lstat().st_mode) == 0o600
+        assert stat.S_IMODE(key_file.parent.lstat().st_mode) == 0o700
+        token = key_file.read_text(encoding="utf-8").strip()
+        assert len(token) >= 32
+
+        # Unauthenticated client gets 200 on /health and 401 on /v1/models
+        with VProtClient(f"http://127.0.0.1:{port}") as anon:
+            assert anon.health()["status"] == "ok"
+            with pytest.raises(VProtClientError) as exc_info:
+                anon.models()
+            assert exc_info.value.status == 401
+
+        # Authenticated via api_key_file succeeds
+        with VProtClient(f"http://127.0.0.1:{port}", api_key_file=key_file) as authed:
+            models_resp = authed.models()
+            assert models_resp["object"] == "list" and len(models_resp["data"]) > 0
+    finally:
+        stop()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="AF_UNIX sockets require POSIX")
+def test_unix_domain_socket_transport_and_live_collision_guard() -> None:
+    import os
+    import socket
+    import stat
+    import tempfile
+
+    # Keep AF_UNIX path short (< 104 bytes on macOS) inside /tmp
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="vp_uds_") as td:
+        sock_path = Path(td) / "serve.sock"
+        key_path = Path(td) / "api.key"
+
+        # Refuses to overwrite a regular file at unix_socket path
+        regular = Path(td) / "not_a_socket.txt"
+        regular.write_text("keep", encoding="utf-8")
+        bad_srv = VProtServer(
+            ServeConfig(unix_socket=regular, vram_budget_mb=4000.0, total_vram_mb=8000.0),
+            worker_factory=lambda n: MockWorker(n),
+        )
+        with pytest.raises(FileExistsError, match="non-socket"):
+            asyncio.run(bad_srv.start())
+        assert regular.read_text(encoding="utf-8") == "keep"
+
+        # Recovers cleanly from a stale (unconnected) socket inode left by a crashed daemon
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(str(sock_path))
+        stale.close()
+        assert sock_path.exists()
+
+        ready_evt = threading.Event()
+        holder: dict[str, Any] = {}
+
+        def _run_uds() -> None:
+            async def _main() -> None:
+                cfg = ServeConfig(
+                    unix_socket=sock_path,
+                    auto_api_key=True,
+                    api_key_file=key_path,
+                    vram_budget_mb=8000.0,
+                    total_vram_mb=16000.0,
+                )
+                srv = VProtServer(cfg, worker_factory=lambda n: MockWorker(n, vram_mb=100.0))
+                await srv.start()
+                holder.update(srv=srv, ev=asyncio.Event(), loop=asyncio.get_running_loop())
+                ready_evt.set()
+                await holder["ev"].wait()
+                await srv.stop()
+
+            asyncio.run(_main())
+
+        t = threading.Thread(target=_run_uds, daemon=True)
+        t.start()
+        assert ready_evt.wait(timeout=10.0)
+        try:
+            assert stat.S_IMODE(sock_path.lstat().st_mode) == 0o600
+
+            # Second server targeting the live socket refuses to steal it
+            dup_srv = VProtServer(
+                ServeConfig(unix_socket=sock_path, vram_budget_mb=4000.0, total_vram_mb=8000.0),
+                worker_factory=lambda n: MockWorker(n),
+            )
+            with pytest.raises(OSError, match="already in use"):
+                asyncio.run(dup_srv.start())
+
+            # Both unix_socket=... and unix:///... URL work for JSON + SSE streaming
+            with VProtClient(unix_socket=sock_path, api_key_file=key_path) as client:
+                assert client.health()["status"] == "ok"
+                assert client.models()["object"] == "list"
+                rx = client.relax(pdb=MINI_PDB, n_relax=1, seed=0)
+                assert rx["ok"] is True
+                events = list(
+                    client.design_stream(
+                        engine="vprot-boltzgen",
+                        fixture_dir="/tmp/fake_fix",
+                        M=64,
+                        N=16,
+                        num_designs=2,
+                    )
+                )
+                assert [ev["event"] for ev in events] == ["started", "result", "done"]
+
+            with VProtClient(f"unix://{sock_path}", api_key_file=key_path) as client2:
+                assert client2.health()["status"] == "ok"
+        finally:
+            holder["loop"].call_soon_threadsafe(holder["ev"].set)
+            t.join(timeout=10.0)
+
+        # Socket inode is unlinked cleanly on stop()
+        assert not sock_path.exists()
+

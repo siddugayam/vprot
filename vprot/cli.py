@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -417,6 +418,12 @@ def _run_serve_cli(argv: list[str]) -> int:
     ap.add_argument("--host", type=str, default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
     ap.add_argument(
+        "--unix-socket",
+        type=Path,
+        default=None,
+        help="Bind a 0600 Unix domain socket instead of TCP host:port (recommended on shared multi-user nodes)",
+    )
+    ap.add_argument(
         "--gpu-memory-utilization",
         type=float,
         default=0.85,
@@ -450,6 +457,17 @@ def _run_serve_cli(argv: list[str]) -> int:
     ap.add_argument("--work-root", type=Path, default=None, help="Scratch directory for server temp/design artifacts")
     ap.add_argument("--request-timeout", type=float, default=600.0, help="Per-request timeout in seconds")
     ap.add_argument("--api-key", type=str, default=None, help="Optional Bearer token required on all non-/health endpoints")
+    ap.add_argument(
+        "--api-key-file",
+        type=Path,
+        default=None,
+        help="Read Bearer token from file (or write generated 0600 token file when combined with --auto-api-key)",
+    )
+    ap.add_argument(
+        "--auto-api-key",
+        action="store_true",
+        help="Generate a random Bearer token at startup and write it to --api-key-file (or <work-root>/api.key)",
+    )
     ap.add_argument(
         "--allow-read-root",
         type=Path,
@@ -492,10 +510,13 @@ def _run_serve_cli(argv: list[str]) -> int:
     if args.max_connections < 1:
         ap.error("--max-connections must be >= 1")
 
-    if args.host not in ("127.0.0.1", "localhost", "::1") and not args.api_key:
+    has_any_key = bool(
+        args.api_key or args.api_key_file or args.auto_api_key or os.environ.get("VPROT_API_KEY", "").strip()
+    )
+    if args.unix_socket is None and args.host not in ("127.0.0.1", "localhost", "::1") and not has_any_key:
         print(
-            f"[vprot serve] WARNING: binding non-loopback host {args.host!r} without --api-key; "
-            "consider setting --api-key and --allow-read-root/--allow-write-root.",
+            f"[vprot serve] WARNING: binding non-loopback host {args.host!r} without --api-key/--auto-api-key; "
+            "consider setting --auto-api-key and --allow-read-root/--allow-write-root.",
             file=sys.stderr,
         )
 
@@ -503,6 +524,7 @@ def _run_serve_cli(argv: list[str]) -> int:
     cfg = ServeConfig(
         host=args.host,
         port=args.port,
+        unix_socket=args.unix_socket,
         gpu_memory_utilization=args.gpu_memory_utilization,
         vram_budget_mb=args.vram_budget_mb,
         batch_wait_ms=args.batch_wait_ms,
@@ -513,6 +535,8 @@ def _run_serve_cli(argv: list[str]) -> int:
         work_root=args.work_root,
         request_timeout_s=args.request_timeout,
         api_key=args.api_key,
+        api_key_file=args.api_key_file,
+        auto_api_key=args.auto_api_key,
         allow_read_roots=list(args.allow_read_root or []),
         allow_write_roots=list(args.allow_write_root or []),
         cors_allow_origin=args.cors_allow_origin,
