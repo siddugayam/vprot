@@ -13,6 +13,7 @@ import importlib.metadata
 import os
 import platform
 import shutil
+import ssl
 import stat
 import sys
 import tarfile
@@ -110,9 +111,35 @@ def parse_sha256_text(text: str) -> str:
     return first
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    cert_dir_raw = os.environ.get("SSL_CERT_DIR", "").strip()
+    capath: str | None = None
+    if cert_dir_raw:
+        cert_dir = Path(cert_dir_raw).expanduser()
+        if not cert_dir.is_dir():
+            raise FileNotFoundError(f"TLS CA directory from SSL_CERT_DIR={cert_dir_raw!r} does not exist")
+        capath = str(cert_dir)
+
+    for var_name in ("VPROT_CA_BUNDLE", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        raw_val = os.environ.get(var_name, "").strip()
+        if not raw_val:
+            continue
+        p = Path(raw_val).expanduser()
+        if p.is_file():
+            return ssl.create_default_context(cafile=str(p), capath=capath)
+        if p.is_dir():
+            return ssl.create_default_context(capath=str(p))
+        raise FileNotFoundError(f"TLS CA bundle from {var_name}={raw_val!r} does not exist")
+
+    if capath is not None:
+        return ssl.create_default_context(capath=capath)
+    return ssl.create_default_context()
+
+
 def _download(url: str, dest: Path) -> None:
     req = urllib.request.Request(url, headers={"User-Agent": "vprot-prebuilt-fetcher"})
-    with urllib.request.urlopen(req, timeout=180) as resp, dest.open("wb") as out:
+    ssl_ctx = _build_ssl_context() if url.lower().startswith("https://") else None
+    with urllib.request.urlopen(req, timeout=180, context=ssl_ctx) as resp, dest.open("wb") as out:
         shutil.copyfileobj(resp, out)
 
 

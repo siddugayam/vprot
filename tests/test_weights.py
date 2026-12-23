@@ -14,8 +14,10 @@ import vprot
 from vprot.cli import main as cli_main
 from vprot.weights import (
     WEIGHT_BY_ID,
+    _download_file,
     _safe_extract_tar,
     _safe_extract_zip,
+    build_ssl_context,
     select_weights,
     setup_weights,
     weights_status,
@@ -135,3 +137,127 @@ def test_safe_tar_and_zip_extraction_and_mocked_alphafold_setup(tmp_path: Path, 
         zf.writestr("../escape.txt", "evil")
     with pytest.raises(RuntimeError, match="unsafe zip"):
         _safe_extract_zip(bad_zip, tmp_path / "out_zip")
+
+
+def _generate_test_ca_pem(out_pem: Path) -> Path:
+    import subprocess as _sp
+
+    key_path = out_pem.with_suffix(".key")
+    _sp.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(out_pem),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=vprot-test-institutional-ca",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return out_pem
+
+
+def test_custom_ca_bundle_env_precedence_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in ("VPROT_CA_BUNDLE", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(var, raising=False)
+
+    ca1 = _generate_test_ca_pem(tmp_path / "ca1.pem")
+    ca2 = _generate_test_ca_pem(tmp_path / "ca2.pem")
+
+    # Explicit ca_bundle loads single custom CA certificate
+    ctx_explicit = build_ssl_context(ca1)
+    assert ctx_explicit.cert_store_stats()["x509_ca"] >= 1
+
+    # REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE are honored by stdlib downloader
+    monkeypatch.setenv("CURL_CA_BUNDLE", str(ca1))
+    ctx_curl = build_ssl_context()
+    subjects_curl = [c.get("subject") for c in ctx_curl.get_ca_certs()]
+    assert any("vprot-test-institutional-ca" in repr(s) for s in subjects_curl)
+
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(ca2))
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        fake_resp = io.BytesIO(b"checkpoint-bytes")
+        fake_resp.headers = {"Content-Length": "16"}  # type: ignore[attr-defined]
+        mock_urlopen.return_value.__enter__.return_value = fake_resp
+        out = _download_file("https://files.example.org/model.pt", tmp_path / "dl" / "model.pt", quiet=True)
+        assert out.read_bytes() == b"checkpoint-bytes"
+        passed_ctx = mock_urlopen.call_args.kwargs.get("context")
+        assert passed_ctx is not None
+
+    # Broken CA bundle env var fails fast naming the exact variable
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "missing_ca.pem"))
+    with pytest.raises(FileNotFoundError, match="REQUESTS_CA_BUNDLE"):
+        build_ssl_context()
+
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE")
+    with pytest.raises(FileNotFoundError, match="TLS CA bundle path does not exist"):
+        build_ssl_context(tmp_path / "missing_explicit.pem")
+
+
+def test_offline_mode_and_local_mirror_staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    monkeypatch.delenv("VPROT_OFFLINE", raising=False)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("VPROT_WEIGHTS_SOURCE_DIR", raising=False)
+
+    empty_wdir = tmp_path / "empty_weights"
+    # --offline CLI flag refuses network downloads immediately with actionable message
+    rc = cli_main(
+        ["weights", "setup", "--engine", "vprot-bindcraft2", "--weights-dir", str(empty_wdir), "--offline"]
+    )
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "Offline mode active" in err and "alphafold2" in err
+
+    # VPROT_OFFLINE=1 env var also enforces offline mode
+    monkeypatch.setenv("VPROT_OFFLINE", "1")
+    with pytest.raises(RuntimeError, match="Offline mode active"):
+        setup_weights(engine="vprot-bindcraft2", weights_dir=empty_wdir)
+
+    # Stage 1: raw archive in flat shared mirror directory packs cleanly offline without deleting mirror file
+    mirror_raw = tmp_path / "shared_raw_mirror"
+    mirror_raw.mkdir()
+    tar_path = mirror_raw / "alphafold_params_2022-12-06.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        data = b"offline-staged-npz"
+        info = tarfile.TarInfo(name="params_model_1_multimer_v3.npz")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+
+    wdir_from_raw = tmp_path / "node_weights_from_raw"
+    acts = setup_weights(
+        engine="vprot-bindcraft2",
+        weights_dir=wdir_from_raw,
+        source_dir=mirror_raw,
+        keep_raw=False,
+    )
+    assert acts[0]["download"] is False
+    assert (wdir_from_raw / "alphafold" / "params_model_1_multimer_v3.npz").read_bytes() == b"offline-staged-npz"
+    assert tar_path.is_file(), "read-only shared mirror archive must never be deleted by keep_raw=False"
+
+    # Stage 2: pre-packed weights directory (`stage_ready`) copies directly offline without repacking
+    wdir_from_ready = tmp_path / "node_weights_from_ready"
+    rc_stage = cli_main(
+        [
+            "weights",
+            "setup",
+            "--engine",
+            "vprot-bindcraft2",
+            "--weights-dir",
+            str(wdir_from_ready),
+            "--from-dir",
+            str(wdir_from_raw),
+            "--offline",
+        ]
+    )
+    assert rc_stage == 0
+    assert (wdir_from_ready / "alphafold" / "params_model_1_multimer_v3.npz").read_bytes() == b"offline-staged-npz"
+

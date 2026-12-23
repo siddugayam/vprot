@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -830,18 +831,71 @@ def weights_status(
     return [inspect_weight(s, wdir) for s in specs]
 
 
-def _download_file(url: str, dest: Path, *, quiet: bool = False) -> Path:
-    """Download `url` atomically to `dest` using stdlib urllib (supports HF_TOKEN)."""
+_CA_BUNDLE_ENV_VARS: tuple[str, ...] = (
+    "VPROT_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+)
+
+
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def build_ssl_context(ca_bundle: Path | str | None = None) -> ssl.SSLContext:
+    """Build a verified TLS context honoring custom CA bundle flags and institutional proxy env vars."""
+    cert_dir_raw = os.environ.get("SSL_CERT_DIR", "").strip()
+    capath: str | None = None
+    if cert_dir_raw:
+        cert_dir_path = Path(cert_dir_raw).expanduser()
+        if not cert_dir_path.is_dir():
+            raise FileNotFoundError(f"TLS CA directory from SSL_CERT_DIR={cert_dir_raw!r} does not exist")
+        capath = str(cert_dir_path)
+
+    if ca_bundle is not None and str(ca_bundle).strip():
+        p = Path(ca_bundle).expanduser()
+        if p.is_file():
+            return ssl.create_default_context(cafile=str(p), capath=capath)
+        if p.is_dir():
+            return ssl.create_default_context(capath=str(p))
+        raise FileNotFoundError(f"TLS CA bundle path does not exist: {p}")
+
+    for var_name in _CA_BUNDLE_ENV_VARS:
+        raw_val = os.environ.get(var_name, "").strip()
+        if not raw_val:
+            continue
+        p = Path(raw_val).expanduser()
+        if p.is_file():
+            return ssl.create_default_context(cafile=str(p), capath=capath)
+        if p.is_dir():
+            return ssl.create_default_context(capath=str(p))
+        raise FileNotFoundError(f"TLS CA bundle from {var_name}={raw_val!r} does not exist")
+
+    if capath is not None:
+        return ssl.create_default_context(capath=capath)
+    return ssl.create_default_context()
+
+
+def _download_file(
+    url: str,
+    dest: Path,
+    *,
+    quiet: bool = False,
+    ca_bundle: Path | str | None = None,
+) -> Path:
+    """Download `url` atomically to `dest` using stdlib urllib (supports HF_TOKEN and custom CA bundles)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": "vprot-weights-cli/0.2"}
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if hf_token and "huggingface.co" in url:
         headers["Authorization"] = f"Bearer {hf_token}"
 
+    ssl_ctx = build_ssl_context(ca_bundle) if url.lower().startswith("https://") else None
     req = urllib.request.Request(url, headers=headers)
     tmp_path = dest.with_name(f".{dest.name}.part")
     try:
-        with urllib.request.urlopen(req, timeout=300) as resp, tmp_path.open("wb") as out:
+        with urllib.request.urlopen(req, timeout=300, context=ssl_ctx) as resp, tmp_path.open("wb") as out:
             total = resp.headers.get("Content-Length")
             total_bytes = int(total) if total and total.isdigit() else 0
             written = 0
@@ -1024,6 +1078,46 @@ def pack_weight(spec: WeightSpec, raw_path: Path, target_path: Path) -> None:
         raise ValueError(f"Unknown weight packer: {spec.packer!r}")
 
 
+def _find_staged_raw(spec: WeightSpec, mirror_dir: Path) -> Path | None:
+    """Locate a raw checkpoint for `spec` inside `mirror_dir` (nested layout or flat directory)."""
+    candidates: list[Path] = []
+    if spec.raw_relpath:
+        candidates.append(mirror_dir / spec.raw_relpath)
+        candidates.append(mirror_dir / Path(spec.raw_relpath).name)
+    else:
+        candidates.append(mirror_dir / spec.target_relpath)
+        candidates.append(mirror_dir / Path(spec.target_relpath).name)
+    for cand in candidates:
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    return None
+
+
+def _stage_ready_target(spec: WeightSpec, mirror_dir: Path, target: Path) -> None:
+    """Copy an already-packed weight artifact from `mirror_dir` into `target`."""
+    src_target = mirror_dir / spec.target_relpath
+    if src_target.resolve() == target.resolve():
+        return
+    if spec.is_dir:
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_target, target, dirs_exist_ok=True)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = target.with_name(f".{target.name}.stage")
+        try:
+            shutil.copy2(src_target, tmp_p)
+            os.replace(tmp_p, target)
+        except Exception:
+            tmp_p.unlink(missing_ok=True)
+            raise
+        if spec.packer == "af3_blob":
+            src_meta = src_target.parent / ".source"
+            if src_meta.is_file():
+                shutil.copy2(src_meta, target.parent / ".source")
+            else:
+                (target.parent / ".source").write_text(spec.url, encoding="utf-8")
+
+
 def setup_weights(
     *,
     engine: str = "all",
@@ -1035,10 +1129,25 @@ def setup_weights(
     keep_raw: bool = True,
     force: bool = False,
     dry_run: bool = False,
+    offline: bool | None = None,
+    source_dir: Path | str | None = None,
+    ca_bundle: Path | str | None = None,
 ) -> list[dict[str, Any]]:
-    """Download and/or pack model weights for one or more cuDesign engines."""
+    """Download, stage, and/or pack model weights for one or more cuDesign engines."""
     if download_only and pack_only:
         raise ValueError("--download-only and --pack-only are mutually exclusive.")
+
+    is_offline = bool(offline) if offline is not None else (
+        _env_truthy("VPROT_OFFLINE") or _env_truthy("HF_HUB_OFFLINE")
+    )
+    raw_src_dir = source_dir if source_dir is not None else (
+        os.environ.get("VPROT_WEIGHTS_SOURCE_DIR", "").strip() or None
+    )
+    mirror_dir: Path | None = None
+    if raw_src_dir is not None:
+        mirror_dir = Path(raw_src_dir).expanduser()
+        if not mirror_dir.is_dir():
+            raise FileNotFoundError(f"Weight staging directory does not exist: {mirror_dir}")
 
     wdir = default_weights_dir(weights_dir)
     specs = select_weights(engine=engine, artifacts=artifacts, include_optional=include_optional)
@@ -1064,11 +1173,62 @@ def setup_weights(
             )
             continue
 
+        # 1. Stage pre-packed target directly from `mirror_dir` if available.
+        if (
+            mirror_dir is not None
+            and not download_only
+            and mirror_dir.resolve() != wdir.resolve()
+            and inspect_weight(spec, mirror_dir)["ready"]
+        ):
+            src_ready = mirror_dir / spec.target_relpath
+            plan_stage = {
+                "id": spec.id,
+                "action": "dry_run" if dry_run else "setup",
+                "download": False,
+                "url": None,
+                "source_path": str(src_ready),
+                "pack": False,
+                "packer": "stage_ready",
+                "target": str(target),
+                "needs_torch": False,
+                "license": spec.license_note,
+                "license_url": spec.license_url,
+            }
+            if dry_run:
+                actions.append(plan_stage)
+                continue
+            lic_suffix = f" ({spec.license_url})" if spec.license_url else ""
+            print(f"[weights] Staging ready {spec.id} from {src_ready} -> {target}", flush=True)
+            print(f"[weights] Upstream license for {spec.id}: {spec.license_note}{lic_suffix}", flush=True)
+            _stage_ready_target(spec, mirror_dir, target)
+            actions.append(plan_stage)
+            continue
+
+        # 2. Check vendored repo source or staged raw checkpoint in `mirror_dir`.
         use_local = local_src is not None and local_src.is_file()
-        src_path = local_src if use_local else raw
+        staged_raw = None if use_local or mirror_dir is None else _find_staged_raw(spec, mirror_dir)
+        use_staged = staged_raw is not None and (not raw.is_file() or force or mirror_dir.resolve() != wdir.resolve())
+        src_path = local_src if use_local else (staged_raw if (use_staged and staged_raw is not None) else raw)
+        external_src = use_local or (use_staged and staged_raw is not None and staged_raw.resolve() != raw.resolve())
+
         is_cf_fetch = spec.packer == "colabfold_fetch"
-        need_download = (not pack_only) and (not use_local) and (is_cf_fetch or force or not raw.is_file())
+        need_download = (not pack_only) and (not use_local) and (not use_staged) and (
+            is_cf_fetch or force or not raw.is_file()
+        )
         need_pack = (not download_only) or is_cf_fetch
+
+        if is_offline and not dry_run:
+            if is_cf_fetch:
+                raise RuntimeError(
+                    f"Offline mode active: cannot run network fetch-weights for '{spec.id}'. "
+                    f"Pre-stage '{spec.target_relpath}' or pass --from-dir."
+                )
+            if need_download:
+                raise RuntimeError(
+                    f"Offline mode active: missing local checkpoint for '{spec.id}' at {raw} "
+                    f"(upstream URL: {spec.url}). Pre-download with `vprot weights setup --download-only` "
+                    "or stage via `--from-dir`."
+                )
 
         plan = {
             "id": spec.id,
@@ -1084,6 +1244,11 @@ def setup_weights(
             "license_url": spec.license_url,
         }
         if dry_run:
+            if is_offline and (need_download or is_cf_fetch):
+                raise RuntimeError(
+                    f"Offline mode active: '{spec.id}' would require downloading from {spec.url} "
+                    f"(missing {raw})."
+                )
             actions.append(plan)
             continue
 
@@ -1108,27 +1273,45 @@ def setup_weights(
             actions.append(plan)
             continue
 
+        if download_only and use_staged and staged_raw is not None and staged_raw.resolve() != raw.resolve():
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(staged_raw, raw)
+            if spec.packer == "script_progen2":
+                staged_cfg = staged_raw.parent / "config.json"
+                if staged_cfg.is_file():
+                    shutil.copy2(staged_cfg, raw.parent / "config.json")
+
         if need_download:
             print(
                 f"[weights] Downloading {spec.id} (~{spec.approx_size_mb} MB) from {spec.url}\n"
                 f"          Upstream license: {spec.license_note}{lic_suffix}",
                 flush=True,
             )
-            _download_file(spec.url, raw)
+            _download_file(spec.url, raw, ca_bundle=ca_bundle)
 
         if spec.packer == "script_progen2" and not pack_only:
-            cfg_path = raw.parent / "config.json"
+            cfg_path = src_path.parent / "config.json"
             if force or not cfg_path.is_file():
+                if is_offline:
+                    raise RuntimeError(
+                        f"Offline mode active: missing sibling config.json for '{spec.id}' at {cfg_path}."
+                    )
+                target_cfg = raw.parent / "config.json"
                 cfg_url = spec.url.rsplit("/", 1)[0] + "/config.json"
                 print(f"[weights] Downloading sibling config.json for {spec.id} from {cfg_url}", flush=True)
-                _download_file(cfg_url, cfg_path, quiet=True)
+                _download_file(cfg_url, target_cfg, quiet=True, ca_bundle=ca_bundle)
+                if src_path.parent.resolve() != raw.parent.resolve() and not raw.is_file():
+                    raw.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_path, raw)
+                    src_path = raw
+                    external_src = False
 
         if need_pack:
             if not need_download:
                 print(f"[weights] Upstream license for {spec.id}: {spec.license_note}{lic_suffix}", flush=True)
             print(f"[weights] Packing {spec.id} ({src_path.name} -> {target})...", flush=True)
             pack_weight(spec, src_path, target)
-            if not keep_raw and not use_local and raw.is_file() and raw.resolve() != target.resolve():
+            if not keep_raw and not external_src and raw.is_file() and raw.resolve() != target.resolve():
                 raw.unlink(missing_ok=True)
 
         actions.append(plan)
@@ -1165,10 +1348,27 @@ def weights_cli_main(argv: list[str] | None = None) -> int:
         p.add_argument("--engine", "-e", type=str, default="all", help="vProt engine ID (default: all)")
         p.add_argument("--artifact", "-a", nargs="+", default=None, help="Specific artifact IDs (e.g. abmpnn rf2_ab alphafold2)")
         p.add_argument("--weights-dir", type=Path, default=None, help="Root weights directory")
+        p.add_argument(
+            "--from-dir",
+            type=Path,
+            default=None,
+            help="Stage raw or pre-packed weights from a local mirror/cache directory before downloading",
+        )
         p.add_argument("--include-optional", action="store_true", help="Also include optional weights (e.g. boltzgen1_adherence, boltzgen_mols)")
         if name == "setup":
             p.add_argument("--download-only", action="store_true", help="Only download raw checkpoints without packing")
             p.add_argument("--remove-raw", action="store_true", help="Delete downloaded raw .pt/.ckpt/.tar after packing")
+            p.add_argument(
+                "--offline",
+                action="store_true",
+                help="Forbid network access; fail fast unless weights are already present or staged via --from-dir",
+            )
+            p.add_argument(
+                "--ca-bundle",
+                type=Path,
+                default=None,
+                help="Custom PEM CA certificate file or directory for HTTPS downloads",
+            )
         p.add_argument("--force", action="store_true", help="Re-download/re-pack even if target already exists")
         p.add_argument("--dry-run", action="store_true", help="Show planned actions without downloading or writing files")
 
@@ -1195,6 +1395,7 @@ def weights_cli_main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
+        cli_offline: bool | None = True if bool(getattr(args, "offline", False)) else None
         actions = setup_weights(
             engine=args.engine,
             artifacts=args.artifact,
@@ -1205,6 +1406,9 @@ def weights_cli_main(argv: list[str] | None = None) -> int:
             keep_raw=not bool(getattr(args, "remove_raw", False)),
             force=args.force,
             dry_run=args.dry_run,
+            offline=cli_offline,
+            source_dir=getattr(args, "from_dir", None),
+            ca_bundle=getattr(args, "ca_bundle", None),
         )
     except (ValueError, FileNotFoundError, ImportError, RuntimeError, urllib.error.URLError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
