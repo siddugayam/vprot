@@ -33,7 +33,7 @@ class ModelSpec:
     """Static metadata for a model managed by `vprot serve`."""
 
     name: str
-    family: str  # "relax" | "inverse-fold" | "fold" | "design"
+    family: str  # "relax" | "inverse-fold" | "fold" | "design" | "embed"
     estimated_vram_mb: float
     description: str
     aliases: tuple[str, ...] = ()
@@ -118,6 +118,218 @@ DEFAULT_MODEL_SPECS: dict[str, ModelSpec] = {
         family="fold",
         estimated_vram_mb=2600.0,
         description="vProt resident AlphaFold2 structure prediction (cf-af2 --multi --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    # ------------------------------------------------------------------
+    # Additional native CUDA colabfold-cuda structure prediction models
+    # ------------------------------------------------------------------
+    "vprot-af3": ModelSpec(
+        name="vprot-af3",
+        family="fold",
+        estimated_vram_mb=3600.0,
+        description="vProt resident AlphaFold 3 structure prediction (cf-af3 --model=af3 --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-openfold3": ModelSpec(
+        name="vprot-openfold3",
+        family="fold",
+        estimated_vram_mb=3600.0,
+        description="vProt resident OpenFold3 (of3-ob/openbind0) structure prediction (cf-af3 --model=openbind0 --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-chai1": ModelSpec(
+        name="vprot-chai1",
+        family="fold",
+        estimated_vram_mb=6800.0,
+        description="vProt resident Chai-1 + ESM2-3B structure prediction (cf-af3 --model=chai1 --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-protenix2": ModelSpec(
+        name="vprot-protenix2",
+        family="fold",
+        estimated_vram_mb=3400.0,
+        description="vProt resident Protenix-2 structure prediction (cf-af3 --model=protenix2 --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-rf3": ModelSpec(
+        name="vprot-rf3",
+        family="fold",
+        estimated_vram_mb=3600.0,
+        description="vProt resident RoseTTAFold3 structure prediction (cf-af3 --model=rosettafold3 --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-openbind0": ModelSpec(
+        name="vprot-openbind0",
+        family="fold",
+        estimated_vram_mb=3600.0,
+        description="vProt resident OpenBind-0 structure prediction (cf-af3 --model=openbind0 --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-opendde": ModelSpec(
+        name="vprot-opendde",
+        family="fold",
+        estimated_vram_mb=4800.0,
+        description="vProt resident OpenDDE structure prediction (cf-af3 --model=opendde --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-opendde2": ModelSpec(
+        name="vprot-opendde2",
+        family="fold",
+        estimated_vram_mb=6200.0,
+        description="vProt resident OpenDDE-v2 structure prediction (cf-af3 --model=opendde_v2 --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-intellifold2": ModelSpec(
+        name="vprot-intellifold2",
+        family="fold",
+        estimated_vram_mb=5600.0,
+        description="vProt resident IntelliFold-2 structure prediction (cf-af3 --model=intellifold2 --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-mol1": ModelSpec(
+        name="vprot-mol1",
+        family="fold",
+        estimated_vram_mb=4800.0,
+        description="vProt resident Mol-1 structure prediction (cf-af3 --model=mol1 --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-helico": ModelSpec(
+        name="vprot-helico",
+        family="fold",
+        estimated_vram_mb=3000.0,
+        description="vProt resident Helico contact-conditioned structure prediction (cf-af3 --model=helico --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-esmfold2": ModelSpec(
+        name="vprot-esmfold2",
+        family="fold",
+        estimated_vram_mb=2800.0,
+        description="vProt resident ESMFold2 single-sequence structure prediction (cf-ef2 --serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    # ------------------------------------------------------------------
+    # Wave 1 native C++/CUDA pLMs, inverse folding, and design/scoring
+    # ------------------------------------------------------------------
+    "vprot-esmc": ModelSpec(
+        name="vprot-esmc",
+        family="embed",
+        estimated_vram_mb=1400.0,
+        description="vProt native CUDA ESM-C protein language model embeddings & scoring (vprot-esmc serve)",
+        aliases=(),
+        supports_batch_coalescing=True,
+    ),
+    "vprot-progen2": ModelSpec(
+        name="vprot-progen2",
+        family="embed",
+        estimated_vram_mb=1600.0,
+        description="vProt native CUDA ProGen2 causal pLM embeddings, scoring & generation (vprot-progen2 serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-esm-if1": ModelSpec(
+        name="vprot-esm-if1",
+        family="inverse-fold",
+        estimated_vram_mb=1200.0,
+        description="vProt native CUDA ESM-IF1 GVP-Transformer inverse folding & scoring (vprot-esm-if1 serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-caliby": ModelSpec(
+        name="vprot-caliby",
+        family="inverse-fold",
+        estimated_vram_mb=1200.0,
+        description="vProt native CUDA Caliby single/ensemble inverse folding & scoring (vprot-caliby serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-rfdiff1": ModelSpec(
+        name="vprot-rfdiff1",
+        family="design",
+        estimated_vram_mb=2400.0,
+        description="vProt native zero-DGL RFdiffusion v1 monomer/binder/motif generation (vprot-rfdiff1 serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-af2ig": ModelSpec(
+        name="vprot-af2ig",
+        family="fold",
+        estimated_vram_mb=2800.0,
+        description="vProt native CUDA AF2 Initial Guess binder-target interface scoring & prediction (vprot-af2ig serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    # ------------------------------------------------------------------
+    # Wave 2A native C++/CUDA structure generation & binder design
+    # ------------------------------------------------------------------
+    "vprot-pxdesign": ModelSpec(
+        name="vprot-pxdesign",
+        family="design",
+        estimated_vram_mb=2200.0,
+        description="vProt native CUDA PXDesign zero-trunk all-atom binder diffusion (vprot-pxdesign serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-atlasfold": ModelSpec(
+        name="vprot-atlasfold",
+        family="fold",
+        estimated_vram_mb=7200.0,
+        description="vProt native CUDA AtlasFold / AtlasFold-M single-sequence structure prediction (vprot-atlasfold serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-genie3": ModelSpec(
+        name="vprot-genie3",
+        family="design",
+        estimated_vram_mb=1200.0,
+        description="vProt native CUDA Genie 3 SE(3) IPA branched-polymer diffusion (vprot-genie3 serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-rfd3": ModelSpec(
+        name="vprot-rfd3",
+        family="design",
+        estimated_vram_mb=2800.0,
+        description="vProt native CUDA RFdiffusion3 all-atom EDM diffusion (vprot-rfd3 serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-complexa": ModelSpec(
+        name="vprot-complexa",
+        family="design",
+        estimated_vram_mb=2400.0,
+        description="vProt native CUDA Proteina-Complexa product-space flow-matching binder diffusion + AE decoder (vprot-complexa serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    # ------------------------------------------------------------------
+    # Wave 2B native C++/CUDA differentiable binder hallucination
+    # ------------------------------------------------------------------
+    "vprot-ef2inv": ModelSpec(
+        name="vprot-ef2inv",
+        family="design",
+        estimated_vram_mb=12000.0,
+        description="vProt native CUDA ESMFold2 differentiable binder hallucination (vprot-ef2inv serve)",
+        aliases=(),
+        supports_batch_coalescing=False,
+    ),
+    "vprot-mosaic": ModelSpec(
+        name="vprot-mosaic",
+        family="design",
+        estimated_vram_mb=5200.0,
+        description="vProt native CUDA Mosaic differentiable multi-backend binder design (vprot-mosaic serve)",
         aliases=(),
         supports_batch_coalescing=False,
     ),

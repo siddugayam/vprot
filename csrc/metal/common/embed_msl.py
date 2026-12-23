@@ -10,6 +10,31 @@ import sys
 from pathlib import Path
 
 
+COMMON_METAL_DIR = Path(__file__).resolve().parent
+INCLUDE_RE = re.compile(r'^#include\s+"([^"]+)"\s*$', flags=re.M)
+
+
+def expand_local_includes(path: Path, seen: set[Path]) -> str:
+    resolved = path.resolve()
+    if resolved in seen:
+        return ""
+    seen.add(resolved)
+    txt = resolved.read_text(encoding="utf-8")
+    txt = re.sub(r"^#pragma once\s*$", "", txt, flags=re.M)
+
+    def _repl(m: re.Match) -> str:
+        rel = m.group(1)
+        for cand in (resolved.parent / rel, COMMON_METAL_DIR / rel):
+            if cand.is_file():
+                body = expand_local_includes(cand, seen)
+                if not body:
+                    return f"// (already included {cand.name})"
+                return f"// ---- begin {cand.name}\n{body}\n// ---- end {cand.name}"
+        return m.group(0)
+
+    return INCLUDE_RE.sub(_repl, txt)
+
+
 def write_embedded(symbol: str, src: str, out_path: Path, ns: str = "vprot::metal") -> None:
     chunks = [src[i : i + 60000] for i in range(0, len(src), 60000)] or [""]
     literals = "\n".join(f'R"VBIO_MSL({c})VBIO_MSL"' for c in chunks)
@@ -33,7 +58,8 @@ def main() -> None:
     args = sys.argv[1:]
     if len(args) == 3 and not args[0].startswith("--"):
         symbol, in_path, out_path = args[0], Path(args[1]), Path(args[2])
-        write_embedded(symbol, in_path.read_text(encoding="utf-8"), out_path)
+        src = expand_local_includes(in_path, set())
+        write_embedded(symbol, src, out_path)
         return
 
     ns = "vprot::metal"
@@ -60,12 +86,15 @@ def main() -> None:
 
     symbol, out_path = pos[0], Path(pos[1])
     parts: list[str] = []
+    seen: set[Path] = set()
     for raw_in in pos[2:]:
         p = Path(raw_in)
-        txt = p.read_text(encoding="utf-8")
         if strip_inc:
+            txt = p.read_text(encoding="utf-8")
             txt = re.sub(r"^#pragma once\s*$", "", txt, flags=re.M)
             txt = re.sub(r'^#include "[^"]*"\s*$', "", txt, flags=re.M)
+        else:
+            txt = expand_local_includes(p, seen)
         parts.append(f"// ---- {p.name}\n{txt}\n")
     write_embedded(symbol, "".join(parts), out_path, ns=ns)
 

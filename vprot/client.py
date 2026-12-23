@@ -244,25 +244,36 @@ class VProtClient:
         pdb: str | None = None,
         pdb_path: str | Path | None = None,
         pdbs: list[str | Path] | None = None,
+        op: str = "design",
         num_seqs: int = 1,
-        temp: float = 0.1,
-        omit: str = "CX",
+        temp: float | None = None,
+        omit: str | None = None,
         seed: int = 42,
         greedy: bool | None = None,
+        chain: str | None = None,
+        sequence: str | None = None,
         loops: str | None = None,
         chains_to_design: str | None = None,
         design_positions: str | None = None,
         binder_chain: str | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
+        """Run inverse folding or sequence scoring via `POST /v1/inverse-fold`.
+
+        Supported models: `vprot-mpnn`, `vprot-solublempnn`, `vprot-abmpnn`,
+        `vprot-boltzif`, `vprot-esm-if1`, `vprot-caliby`.
+        """
         payload: dict[str, Any] = {
             "model": model,
+            "op": op,
             "num_seqs": num_seqs,
-            "temp": temp,
-            "omit": omit,
             "seed": seed,
             **extra,
         }
+        if omit is not None:
+            payload["omit"] = omit
+        if temp is not None:
+            payload["temp"] = temp
         if pdb is not None:
             payload["pdb"] = pdb
         if pdb_path is not None:
@@ -271,6 +282,10 @@ class VProtClient:
             payload["pdbs"] = [str(p) for p in pdbs]
         if greedy is not None:
             payload["greedy"] = greedy
+        if chain is not None:
+            payload["chain"] = chain
+        if sequence is not None:
+            payload["sequence"] = sequence
         if loops is not None:
             payload["loops"] = loops
         if chains_to_design is not None:
@@ -288,18 +303,99 @@ class VProtClient:
         sequences: list[dict[str, Any]] | None = None,
         pdb: str | None = None,
         pdb_path: str | Path | None = None,
-        recycles: int = 3,
+        out_path: str | Path | None = None,
+        name: str | None = None,
+        recycles: int | None = None,
+        samples: int | None = None,
+        steps: int | None = None,
+        passes: int | None = None,
         seed: int = 42,
         **extra: Any,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"model": model, "recycles": recycles, "seed": seed, **extra}
+        """Run structure prediction or initial-guess scoring via `POST /v1/fold`.
+
+        Supported models:
+          - `cf-af3` dialects: `vprot-boltz2` (default), `vprot-af3`, `vprot-openfold3`,
+            `vprot-chai1`, `vprot-protenix2`, `vprot-rf3`, `vprot-openbind0`,
+            `vprot-opendde`, `vprot-opendde2`, `vprot-intellifold2`, `vprot-mol1`, `vprot-helico`
+          - `cf-ef2`: `vprot-esmfold2`
+          - `cf-af2`: `vprot-af2`
+          - Native antibody / interface models: `vprot-rf2`, `vprot-af2ig`
+        """
+        payload: dict[str, Any] = {"model": model, "seed": seed, **extra}
+        if recycles is not None:
+            payload["recycles"] = recycles
         if sequences is not None:
             payload["sequences"] = sequences
         if pdb is not None:
             payload["pdb"] = pdb
         if pdb_path is not None:
             payload["pdb_path"] = str(pdb_path)
+        if out_path is not None:
+            payload["out_path"] = str(out_path)
+        if name is not None:
+            payload["name"] = name
+        if samples is not None:
+            payload["samples"] = samples
+        if steps is not None:
+            payload["steps"] = steps
+        if passes is not None:
+            payload["passes"] = passes
         return self._request_json("POST", "/v1/fold", payload)
+
+    def embed(
+        self,
+        *,
+        model: str = "vprot-esmc",
+        sequence: str | None = None,
+        sequences: list[str] | None = None,
+        op: str = "embed",
+        layer: int = -1,
+        pool: str = "mean",
+        masked: bool | None = None,
+        prompt: str | None = None,
+        max_new_tokens: int | None = None,
+        num_samples: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        seed: int | None = None,
+        greedy: bool | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Extract pLM embeddings, score sequences, or generate with `POST /v1/embed`.
+
+        Supported models:
+          - `vprot-esmc` (default): `op="embed"` or `op="score"`
+          - `vprot-progen2`: `op="embed"`, `op="score"`, or `op="generate"`
+        """
+        payload: dict[str, Any] = {"model": model, "op": op, **extra}
+        if sequence is not None:
+            payload["sequence"] = sequence
+        if sequences is not None:
+            payload["sequences"] = list(sequences)
+        if op == "embed":
+            payload["layer"] = layer
+            payload["pool"] = pool
+        if masked is not None:
+            payload["masked"] = masked
+        if prompt is not None:
+            payload["prompt"] = prompt
+        if max_new_tokens is not None:
+            payload["max_new_tokens"] = max_new_tokens
+        if num_samples is not None:
+            payload["num_samples"] = num_samples
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if top_k is not None:
+            payload["top_k"] = top_k
+        if seed is not None:
+            payload["seed"] = seed
+        if greedy is not None:
+            payload["greedy"] = greedy
+        return self._request_json("POST", "/v1/embed", payload)
 
     def design(
         self,

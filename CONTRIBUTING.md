@@ -39,9 +39,9 @@ cmake --build build -j
 For native Apple Silicon Metal development (macOS 14+ arm64, Xcode Command Line Tools only, CMake >= 3.24):
 
 ```bash
-# Build all 8 Metal binaries + Metal BindCraft2/Germinal _core extension
-bash scripts/build_ext.sh --with-vprot-bins
-# Add --all to also build third_party/colabfold-metal (cf-af2 / cf-af3)
+# Build all native Metal binaries + Metal BindCraft2/Germinal _core extension
+bash vprot/_build/build_ext.sh --with-vprot-bins
+# Add --all to also build third_party/colabfold-metal (cf-af2 / cf-af3 / cf-ef2)
 ```
 
 ## Licensing

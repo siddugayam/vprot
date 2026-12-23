@@ -12,7 +12,7 @@ Differentiable AF2-Multimer/PTM hallucination accelerated via `vprot.design.bind
 pip install -e third_party/BindCraft2 -e ".[cuda12,dev]"
 
 # Fetch prebuilt verified native binaries (or pass --from-source to compile locally)
-bash scripts/build_ext.sh --from-source --with-cf-af2
+bash vprot/_build/build_ext.sh --from-source --with-cf-af2
 
 # Setup AlphaFold 2 parameters
 vprot weights setup --engine vprot-bindcraft2

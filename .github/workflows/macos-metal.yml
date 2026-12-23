@@ -8,7 +8,7 @@ on:
       - "vprot/**"
       - "tests/**"
       - "CMakeLists.txt"
-      - "scripts/build_ext.sh"
+      - "vprot/_build/build_ext.sh"
       - "pyproject.toml"
       - ".github/workflows/macos-metal.yml"
   pull_request:
@@ -17,7 +17,7 @@ on:
       - "vprot/**"
       - "tests/**"
       - "CMakeLists.txt"
-      - "scripts/build_ext.sh"
+      - "vprot/_build/build_ext.sh"
       - "pyproject.toml"
       - ".github/workflows/macos-metal.yml"
   workflow_dispatch:
@@ -49,7 +49,7 @@ jobs:
 
       - name: Build native Apple Silicon Metal binaries and _core extension
         run: |
-          bash scripts/build_ext.sh --with-vprot-bins
+          bash vprot/_build/build_ext.sh --with-vprot-bins
           for b in vprot-mpnn vprot-boltzif vprot-boltzgen vprot-relax vprot-rf2 vprot-rfdiff vprot-rfab vprot-test-se3; do
             test -x "build/${b}"
           done

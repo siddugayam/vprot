@@ -1,5 +1,5 @@
 site_name: vProt
-site_description: High-throughput, memory-efficient native CUDA and Apple Silicon Metal inference and design engine for protein foundation models.
+site_description: High-throughput, memory-efficient native CUDA, AMD ROCm/HIP, and Apple Silicon Metal inference and design engine for protein foundation models.
 site_url: https://vprot.vbio.dev/
 repo_url: https://github.com/vbio-project/vprot
 repo_name: vbio-project/vprot
@@ -47,6 +47,7 @@ nav:
       - Installation: getting-started/installation.md
       - Quick Start & Hub CLI: getting-started/quickstart.md
       - Apple Silicon (Metal): METAL_BACKEND.md
+      - AMD ROCm (HIP): ROCM_BACKEND.md
   - Engines:
       - vProt-RFantibody & MPNN: engines/rfantibody.md
       - vProt-BoltzGen & BoltzIF: engines/boltzgen.md

@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -39,13 +40,14 @@ class WeightSpec:
     target_relpath: str
     raw_relpath: str | None
     url: str
-    packer: str  # "mpnn" | "rfantibody" | "boltzgen" | "alphafold_tar" | "zip_extract" | "none"
+    packer: str  # "mpnn" | "rfantibody" | "boltzgen" | "alphafold_tar" | "zip_extract" | "script_*" | "colabfold_fetch" | "none"
     local_source: str | None = None
     is_dir: bool = False
     needs_torch: bool = False
     approx_size_mb: int = 0
     license_note: str = ""
     license_url: str = ""
+    cf_model_name: str | None = None
 
 
 WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
@@ -151,8 +153,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
     WeightSpec(
         id="alphafold2",
         description="AlphaFold 2 Multimer v3 + PTM parameters (params_model_*.npz)",
-        engines=("vprot-bindcraft2", "vprot-germinal", "vprot-germinal-multi", "vprot-af2"),
-        required_for=("vprot-bindcraft2", "vprot-germinal", "vprot-germinal-multi", "vprot-af2"),
+        engines=("vprot-bindcraft2", "vprot-germinal", "vprot-germinal-multi", "vprot-af2ig", "vprot-af2"),
+        required_for=("vprot-bindcraft2", "vprot-germinal", "vprot-germinal-multi", "vprot-af2ig", "vprot-af2"),
         target_relpath="alphafold",
         raw_relpath="alphafold/alphafold_params_2022-12-06.tar",
         url="https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar",
@@ -206,9 +208,506 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
         license_note="MIT (Boltz-2 weights; int8 blob via sokrypton/af3-any-model)",
         license_url="https://github.com/jwohlwend/boltz/blob/main/LICENSE",
     ),
+    # ------------------------------------------------------------------
+    # Wave 1 native C++/CUDA pLMs, inverse folding, and RFdiffusion v1
+    # ------------------------------------------------------------------
+    WeightSpec(
+        id="esmc_300m",
+        description="ESM-C 300M protein language model (vprot-esmc)",
+        engines=("vprot-esmc",),
+        required_for=("vprot-esmc",),
+        target_relpath="plm/esmc_300m.cudw",
+        raw_relpath="plm/esmc_300m_2024_12_v0.pth",
+        url="https://huggingface.co/EvolutionaryScale/esmc-300m-2024-12/resolve/main/data/weights/esmc_300m_2024_12_v0.pth",
+        packer="script_esmc",
+        needs_torch=True,
+        approx_size_mb=1270,
+        license_note="Cambrian Open License (EvolutionaryScale ESM-C)",
+        license_url="https://www.evolutionaryscale.ai/policies/cambrian-open-license-agreement",
+    ),
+    WeightSpec(
+        id="esmc_600m",
+        description="ESM-C 600M protein language model (optional, vprot-esmc)",
+        engines=("vprot-esmc",),
+        required_for=(),
+        target_relpath="plm/esmc_600m.cudw",
+        raw_relpath="plm/esmc_600m_2024_12_v0.pth",
+        url="https://huggingface.co/EvolutionaryScale/esmc-600m-2024-12/resolve/main/data/weights/esmc_600m_2024_12_v0.pth",
+        packer="script_esmc",
+        needs_torch=True,
+        approx_size_mb=2400,
+        license_note="Cambrian Open License (EvolutionaryScale ESM-C)",
+        license_url="https://www.evolutionaryscale.ai/policies/cambrian-open-license-agreement",
+    ),
+    WeightSpec(
+        id="progen2_small",
+        description="ProGen2-small causal protein language model (vprot-progen2)",
+        engines=("vprot-progen2",),
+        required_for=("vprot-progen2",),
+        target_relpath="plm/progen2_small.cudw",
+        raw_relpath="plm/progen2_small/pytorch_model.bin",
+        url="https://huggingface.co/hugohrban/progen2-small/resolve/main/pytorch_model.bin",
+        packer="script_progen2",
+        needs_torch=True,
+        approx_size_mb=580,
+        license_note="BSD-3-Clause (Salesforce ProGen2)",
+        license_url="https://github.com/salesforce/progen/blob/main/progen2/LICENSE.txt",
+    ),
+    WeightSpec(
+        id="progen2_medium",
+        description="ProGen2-medium causal protein language model (optional, vprot-progen2)",
+        engines=("vprot-progen2",),
+        required_for=(),
+        target_relpath="plm/progen2_medium.cudw",
+        raw_relpath="plm/progen2_medium/pytorch_model.bin",
+        url="https://huggingface.co/hugohrban/progen2-medium/resolve/main/pytorch_model.bin",
+        packer="script_progen2",
+        needs_torch=True,
+        approx_size_mb=2900,
+        license_note="BSD-3-Clause (Salesforce ProGen2)",
+        license_url="https://github.com/salesforce/progen/blob/main/progen2/LICENSE.txt",
+    ),
+    WeightSpec(
+        id="esm_if1",
+        description="ESM-IF1 GVP-Transformer inverse folding (vprot-esm-if1)",
+        engines=("vprot-esm-if1",),
+        required_for=("vprot-esm-if1",),
+        target_relpath="invfold/esm_if1.cudw",
+        raw_relpath="invfold/esm_if1_gvp4_t16_142M_UR50.pt",
+        url="https://dl.fbaipublicfiles.com/fair-esm/models/esm_if1_gvp4_t16_142M_UR50.pt",
+        packer="script_esm_if1",
+        needs_torch=True,
+        approx_size_mb=545,
+        license_note="MIT (Meta FAIR ESM-IF1)",
+        license_url="https://github.com/facebookresearch/esm/blob/main/LICENSE",
+    ),
+    WeightSpec(
+        id="caliby",
+        description="Caliby single/ensemble inverse folding (vprot-caliby)",
+        engines=("vprot-caliby",),
+        required_for=("vprot-caliby",),
+        target_relpath="invfold/caliby.cudw",
+        raw_relpath="invfold/caliby.ckpt",
+        url="https://huggingface.co/ProteinDesignLab/caliby-weights/resolve/main/caliby/caliby.ckpt",
+        packer="script_caliby",
+        needs_torch=True,
+        approx_size_mb=16,
+        license_note="MIT (ProteinDesignLab Caliby)",
+        license_url="https://github.com/ProteinDesignLab/caliby/blob/main/LICENSE",
+    ),
+    WeightSpec(
+        id="rfdiff1_base",
+        description="RFdiffusion v1 Base unconditional/motif denoiser (vprot-rfdiff1)",
+        engines=("vprot-rfdiff1",),
+        required_for=("vprot-rfdiff1",),
+        target_relpath="rfdiff1/base_ckpt.cudw",
+        raw_relpath="rfdiff1/Base_ckpt.pt",
+        url="https://files.ipd.uw.edu/pub/RFdiffusion/6f5902ac237024bdd0c176cb93063dc4/Base_ckpt.pt",
+        packer="script_rfdiff1",
+        needs_torch=True,
+        approx_size_mb=240,
+        license_note="BSD-3-Clause (RosettaCommons RFdiffusion)",
+        license_url="https://github.com/RosettaCommons/RFdiffusion/blob/main/LICENSE",
+    ),
+    WeightSpec(
+        id="rfdiff1_complex_base",
+        description="RFdiffusion v1 Complex_base binder denoiser (optional, vprot-rfdiff1)",
+        engines=("vprot-rfdiff1",),
+        required_for=(),
+        target_relpath="rfdiff1/complex_base_ckpt.cudw",
+        raw_relpath="rfdiff1/Complex_base_ckpt.pt",
+        url="https://files.ipd.uw.edu/pub/RFdiffusion/e29311f6f1bf1af907f9ef9f44b8328b/Complex_base_ckpt.pt",
+        packer="script_rfdiff1",
+        needs_torch=True,
+        approx_size_mb=240,
+        license_note="BSD-3-Clause (RosettaCommons RFdiffusion)",
+        license_url="https://github.com/RosettaCommons/RFdiffusion/blob/main/LICENSE",
+    ),
+    WeightSpec(
+        id="pxdesign",
+        description="PXDesign v0.1.0 zero-trunk all-atom binder diffusion (vprot-pxdesign)",
+        engines=("vprot-pxdesign",),
+        required_for=("vprot-pxdesign",),
+        target_relpath="pxdesign/pxdesign_v0.1.0.cudw",
+        raw_relpath="pxdesign/pxdesign_v0.1.0.pt",
+        url="https://pxdesign.tos-cn-beijing.volces.com/release_model/pxdesign_v0.1.0.pt",
+        packer="script_pxdesign",
+        needs_torch=True,
+        approx_size_mb=531,
+        license_note="Apache-2.0 (ByteDance PXDesign)",
+        license_url="https://github.com/bytedance/PXDesign/blob/main/LICENSE",
+    ),
+    WeightSpec(
+        id="atlaslm_3b",
+        description="AtlasLM-3B protein language model backbone for AtlasFold (vprot-atlasfold)",
+        engines=("vprot-atlasfold",),
+        required_for=("vprot-atlasfold",),
+        target_relpath="atlasfold/atlaslm_3b.cudw",
+        raw_relpath="atlasfold/atlaslm_3b_base.pth",
+        url="https://huggingface.co/SeonghwanSeo/atlaslm-3b-base/resolve/109c9290c7e7/weights/atlaslm_3b_base.pth",
+        packer="script_atlasfold",
+        needs_torch=True,
+        approx_size_mb=5844,
+        license_note="MIT (AtlasFold / AtlasLM-3B)",
+        license_url="https://github.com/SeonghwanSeo/atlasfold/blob/main/LICENSE",
+    ),
+    WeightSpec(
+        id="atlasfold_monomer",
+        description="AtlasFold monomer trunk + atom14 EDM head (atlasfold-260703)",
+        engines=("vprot-atlasfold",),
+        required_for=("vprot-atlasfold",),
+        target_relpath="atlasfold/atlasfold_monomer.cudw",
+        raw_relpath="atlasfold/atlasfold-260703.pth",
+        url="https://huggingface.co/SeonghwanSeo/atlasfold-260703/resolve/d6e6193bb51e/weights/atlasfold-260703.pth",
+        packer="script_atlasfold",
+        needs_torch=True,
+        approx_size_mb=820,
+        license_note="MIT (AtlasFold)",
+        license_url="https://github.com/SeonghwanSeo/atlasfold/blob/main/LICENSE",
+    ),
+    WeightSpec(
+        id="atlasfold_multimer",
+        description="AtlasFold-M multimer trunk + templates + atom14 EDM head (optional, atlasfold-m-260725)",
+        engines=("vprot-atlasfold",),
+        required_for=(),
+        target_relpath="atlasfold/atlasfold_multimer.cudw",
+        raw_relpath="atlasfold/atlasfold-m-260725.pth",
+        url="https://huggingface.co/SeonghwanSeo/atlasfold-m-260725/resolve/f6e129729927/weights/atlasfold-m-260725.pth",
+        packer="script_atlasfold",
+        needs_torch=True,
+        approx_size_mb=841,
+        license_note="MIT (AtlasFold-M)",
+        license_url="https://github.com/SeonghwanSeo/atlasfold/blob/main/LICENSE",
+    ),
+    WeightSpec(
+        id="genie3_v1",
+        description="Genie 3 V1 SE(3) IPA branched-polymer denoiser (vprot-genie3)",
+        engines=("vprot-genie3",),
+        required_for=("vprot-genie3",),
+        target_relpath="genie3/genie3_v1.cudw",
+        raw_relpath="genie3/step=600000.ckpt",
+        url="https://huggingface.co/yeqinglin/genie3/resolve/9ae31ebb8c56eebdc05ab282a8fd3f6a6d2a03a2/pretrained/v1/checkpoints/step=600000.ckpt",
+        packer="script_genie3",
+        needs_torch=True,
+        approx_size_mb=331,
+        license_note="Apache-2.0 (Genie 3)",
+        license_url="https://github.com/aqlaboratory/genie3/blob/main/LICENSE",
+    ),
+    WeightSpec(
+        id="rfd3_latest",
+        description="RFdiffusion3 all-atom EDM denoiser (vprot-rfd3)",
+        engines=("vprot-rfd3",),
+        required_for=("vprot-rfd3",),
+        target_relpath="rfd3/rfd3_latest.cudw",
+        raw_relpath="rfd3/rfd3_foundry_2025_12_01_remapped.ckpt",
+        url="https://files.ipd.uw.edu/pub/rfd3/rfd3_foundry_2025_12_01_remapped.ckpt",
+        packer="script_rfd3",
+        needs_torch=True,
+        approx_size_mb=2566,
+        license_note="BSD-3-Clause (RosettaCommons RFdiffusion3)",
+        license_url="https://github.com/RosettaCommons/foundry/blob/main/LICENSE.md",
+    ),
+    WeightSpec(
+        id="complexa_binder",
+        description="Proteina-Complexa 160M protein-target binder denoiser (vprot-complexa)",
+        engines=("vprot-complexa",),
+        required_for=("vprot-complexa",),
+        target_relpath="complexa/complexa_binder.cudw",
+        raw_relpath="complexa/complexa.ckpt",
+        url="https://huggingface.co/nvidia/NV-Proteina-Complexa-Protein-Target-160M-v1/resolve/ffed199e32612b98ffa04f4640d34d37b137fca5/complexa.ckpt",
+        packer="script_complexa",
+        needs_torch=True,
+        approx_size_mb=2798,
+        license_note="NVIDIA Open Model License Agreement (Proteina-Complexa)",
+        license_url="https://huggingface.co/nvidia/NV-Proteina-Complexa-Protein-Target-160M-v1/blob/main/LICENSE",
+    ),
+    WeightSpec(
+        id="complexa_ae",
+        description="Proteina-Complexa 12L Atom37+sequence autoencoder decoder (vprot-complexa)",
+        engines=("vprot-complexa",),
+        required_for=("vprot-complexa",),
+        target_relpath="complexa/complexa_ae.cudw",
+        raw_relpath="complexa/complexa_ae.ckpt",
+        url="https://huggingface.co/nvidia/NV-Proteina-Complexa-Protein-Target-160M-v1/resolve/ffed199e32612b98ffa04f4640d34d37b137fca5/complexa_ae.ckpt",
+        packer="script_complexa",
+        needs_torch=True,
+        approx_size_mb=3910,
+        license_note="NVIDIA Open Model License Agreement (Proteina-Complexa AE)",
+        license_url="https://huggingface.co/nvidia/NV-Proteina-Complexa-Protein-Target-160M-v1/blob/main/LICENSE",
+    ),
+    WeightSpec(
+        id="ef2inv_esmc_300m",
+        description="ESMC-300M compact differentiable LM for ESMFold2 binder design (optional, vprot-ef2inv)",
+        engines=("vprot-ef2inv",),
+        required_for=(),
+        target_relpath="ef2inv/esmc_300m.cudw",
+        raw_relpath="ef2inv/esmc_300m_model.safetensors",
+        url="https://huggingface.co/biohub/ESMC-300M-1500000/resolve/main/model.safetensors",
+        packer="script_ef2inv",
+        needs_torch=True,
+        approx_size_mb=1270,
+        license_note="Biohub ESM Model Terms & AUP (ESMC-300M)",
+        license_url="https://biohub.org/acceptable-use-policy/",
+    ),
+    WeightSpec(
+        id="ef2inv_trunk_300m",
+        description="ESMFold2-Experimental-Fast-300M differentiable pair trunk (optional, vprot-ef2inv)",
+        engines=("vprot-ef2inv",),
+        required_for=(),
+        target_relpath="ef2inv/ef2_fast_300m.cudw",
+        raw_relpath="ef2inv/ef2_fast_300m_model.safetensors",
+        url="https://huggingface.co/biohub/ESMFold2-Experimental-Fast-base300M-step1500k/resolve/main/model.safetensors",
+        packer="script_ef2inv",
+        needs_torch=True,
+        approx_size_mb=152,
+        license_note="Biohub ESM Model Terms & AUP (ESMFold2-Experimental-Fast-300M)",
+        license_url="https://biohub.org/acceptable-use-policy/",
+    ),
+    WeightSpec(
+        id="ef2inv_esmc",
+        description="ESMC-6B differentiable language model backbone for ESMFold2 binder design (vprot-ef2inv)",
+        engines=("vprot-ef2inv",),
+        required_for=("vprot-ef2inv",),
+        target_relpath="ef2inv/esmc_6b.cudw",
+        raw_relpath="ef2inv/esmc_6b_model.safetensors",
+        url="https://huggingface.co/biohub/ESMC-6B/resolve/45b0fa5d7fb0/model.safetensors",
+        packer="script_ef2inv",
+        needs_torch=True,
+        approx_size_mb=12100,
+        license_note="Biohub ESM Model Terms & AUP (ESMC-6B)",
+        license_url="https://biohub.org/acceptable-use-policy/",
+    ),
+    WeightSpec(
+        id="ef2inv_trunk",
+        description="ESMFold2-Experimental-Fast 24L differentiable pair trunk (vprot-ef2inv)",
+        engines=("vprot-ef2inv",),
+        required_for=("vprot-ef2inv",),
+        target_relpath="ef2inv/ef2_fast.cudw",
+        raw_relpath="ef2inv/ef2_fast_model.safetensors",
+        url="https://huggingface.co/biohub/ESMFold2-Experimental-Fast/resolve/04dec820ede9/model.safetensors",
+        packer="script_ef2inv",
+        needs_torch=True,
+        approx_size_mb=686,
+        license_note="Biohub ESM Model Terms & AUP (ESMFold2-Experimental-Fast)",
+        license_url="https://biohub.org/acceptable-use-policy/",
+    ),
+    WeightSpec(
+        id="mosaic_boltz2",
+        description="Mosaic Boltz-2 differentiable trunk bundle (vprot-mosaic)",
+        engines=("vprot-mosaic",),
+        required_for=("vprot-mosaic",),
+        target_relpath="mosaic/af3am-boltz2",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/ba282d31e471ec044458e8653dcbbe22150ff346/boltz2/boltz2.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=487,
+        license_note="MIT (Mosaic Boltz-2 backend via af3-any-model)",
+        license_url="https://github.com/escalante-bio/mosaic/blob/main/LICENSE",
+        cf_model_name="boltz2",
+    ),
+    # ------------------------------------------------------------------
+    # colabfold-cuda native structure prediction checkpoints (cf-af3 / cf-ef2)
+    # ------------------------------------------------------------------
+    WeightSpec(
+        id="cf_boltz2",
+        description="Boltz-2 int8 checkpoint for cf-af3 via fetch-weights (optional mirror for vprot-boltz2)",
+        engines=("vprot-boltz2",),
+        required_for=(),
+        target_relpath="localfold/af3am-boltz2",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/ba282d31e471ec044458e8653dcbbe22150ff346/boltz2/boltz2.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=487,
+        license_note="MIT (Boltz-2 via af3-any-model)",
+        license_url="https://github.com/jwohlwend/boltz/blob/main/LICENSE",
+        cf_model_name="boltz2",
+    ),
+    WeightSpec(
+        id="cf_af3",
+        description="AlphaFold 3 int8 checkpoint for cf-af3 (vprot-af3, academic non-commercial)",
+        engines=("vprot-af3",),
+        required_for=("vprot-af3",),
+        target_relpath="localfold/af3am-af3",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/98f787eacd6e49cdba88e044622773a8702f03fe/alphafold3/af3.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=350,
+        license_note="AlphaFold 3 Terms of Use (Google DeepMind, academic non-commercial)",
+        license_url="https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md",
+        cf_model_name="af3",
+    ),
+    WeightSpec(
+        id="cf_chai1",
+        description="Chai-1 + ESM2-3B int8 checkpoints for cf-af3 (vprot-chai1)",
+        engines=("vprot-chai1",),
+        required_for=("vprot-chai1",),
+        target_relpath="localfold/af3am-chai1",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/409646dfb573f2b008a2c96537cf2d5aca82908a/chai1/chai1.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=2812,
+        license_note="Apache-2.0 (Chai-1 via af3-any-model)",
+        license_url="https://github.com/chaidiscovery/chai-lab/blob/main/LICENSE",
+        cf_model_name="chai1",
+    ),
+    WeightSpec(
+        id="cf_protenix2",
+        description="Protenix-2 int8 checkpoint for cf-af3 (vprot-protenix2)",
+        engines=("vprot-protenix2",),
+        required_for=("vprot-protenix2",),
+        target_relpath="localfold/af3am-protenix2",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/98f787eacd6e49cdba88e044622773a8702f03fe/protenix/protenix2.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=292,
+        license_note="Apache-2.0 (ByteDance Protenix-2 via af3-any-model)",
+        license_url="https://github.com/bytedance/Protenix/blob/main/LICENSE",
+        cf_model_name="protenix2",
+    ),
+    WeightSpec(
+        id="cf_rf3",
+        description="RoseTTAFold3 int8 checkpoint for cf-af3 (vprot-rf3)",
+        engines=("vprot-rf3",),
+        required_for=("vprot-rf3",),
+        target_relpath="localfold/af3am-rosettafold3",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/535beb5f1c0f3849d23dcdc9c28a3d2338173266/rosettafold3/rosettafold3.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=352,
+        license_note="BSD-3-Clause (RosettaCommons RF3 via af3-any-model)",
+        license_url="https://github.com/RosettaCommons/foundry/blob/main/LICENSE",
+        cf_model_name="rosettafold3",
+    ),
+    WeightSpec(
+        id="cf_openbind0",
+        description="OpenFold3 / OpenBind-0 int8 checkpoint for cf-af3 (vprot-openbind0, vprot-openfold3)",
+        engines=("vprot-openbind0", "vprot-openfold3"),
+        required_for=("vprot-openbind0", "vprot-openfold3"),
+        target_relpath="localfold/af3am-openbind0",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/98f787eacd6e49cdba88e044622773a8702f03fe/openfold3/openbind0.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=351,
+        license_note="Apache-2.0 (OpenFold3 / OpenBind-0 via af3-any-model)",
+        license_url="https://github.com/aqlaboratory/openfold-3/blob/main/LICENSE",
+        cf_model_name="openbind0",
+    ),
+    WeightSpec(
+        id="cf_opendde",
+        description="OpenDDE int8 checkpoint for cf-af3 (vprot-opendde)",
+        engines=("vprot-opendde",),
+        required_for=("vprot-opendde",),
+        target_relpath="localfold/af3am-opendde",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/98f787eacd6e49cdba88e044622773a8702f03fe/opendde/opendde.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=541,
+        license_note="OpenDDE License (via af3-any-model)",
+        license_url="https://huggingface.co/sokrypton/af3-any-model",
+        cf_model_name="opendde",
+    ),
+    WeightSpec(
+        id="cf_opendde2",
+        description="OpenDDE-v2 int8 checkpoint for cf-af3 (vprot-opendde2)",
+        engines=("vprot-opendde2",),
+        required_for=("vprot-opendde2",),
+        target_relpath="localfold/af3am-opendde_v2",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/73fab36883c193147799069fe40ce9d3b7eb0b10/opendde/opendde_v2.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=749,
+        license_note="OpenDDE-v2 Community License (Aureka)",
+        license_url="https://huggingface.co/sokrypton/af3-any-model",
+        cf_model_name="opendde_v2",
+    ),
+    WeightSpec(
+        id="cf_intellifold2",
+        description="IntelliFold-2 int8 checkpoint for cf-af3 (vprot-intellifold2)",
+        engines=("vprot-intellifold2",),
+        required_for=("vprot-intellifold2",),
+        target_relpath="localfold/af3am-intellifold2",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/98f787eacd6e49cdba88e044622773a8702f03fe/intellifold2/intellifold2.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=800,
+        license_note="Apache-2.0 (IntelliFold-2 via af3-any-model)",
+        license_url="https://huggingface.co/sokrypton/af3-any-model",
+        cf_model_name="intellifold2",
+    ),
+    WeightSpec(
+        id="cf_mol1",
+        description="Mol-1 int8 checkpoint for cf-af3 (vprot-mol1)",
+        engines=("vprot-mol1",),
+        required_for=("vprot-mol1",),
+        target_relpath="localfold/af3am-mol1",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/1b41e3337b861081c321420c3f4a40ff9e2a6044/mol1/mol1.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=503,
+        license_note="Apache-2.0 (Molence Bio Mol-1 via af3-any-model)",
+        license_url="https://huggingface.co/sokrypton/af3-any-model",
+        cf_model_name="mol1",
+    ),
+    WeightSpec(
+        id="cf_helico",
+        description="Helico contact-conditioned int8 checkpoint for cf-af3 (vprot-helico)",
+        engines=("vprot-helico",),
+        required_for=("vprot-helico",),
+        target_relpath="localfold/af3am-helico",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/033ef45e33bfad72476e240ece6a8c78630399bb/helico/helico.int8.bin.zst",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=232,
+        license_note="Apache-2.0 (Open-Athena Helico via af3-any-model)",
+        license_url="https://huggingface.co/sokrypton/af3-any-model",
+        cf_model_name="helico",
+    ),
+    WeightSpec(
+        id="cf_esmfold2",
+        description="ESMFold2 (ef2-fast-600m + ESM-C 600M) bundles for cf-ef2 (vprot-esmfold2)",
+        engines=("vprot-esmfold2",),
+        required_for=("vprot-esmfold2",),
+        target_relpath="localfold/model-esmfold2-int5",
+        raw_relpath=None,
+        url="https://huggingface.co/sokrypton/af3-any-model/tree/main/esmfold2",
+        packer="colabfold_fetch",
+        is_dir=True,
+        needs_torch=False,
+        approx_size_mb=353,
+        license_note="Cambrian Open License / MIT (Biohub ESMFold2)",
+        license_url="https://www.evolutionaryscale.ai/policies/cambrian-open-license-agreement",
+        cf_model_name="ef2-fast-600m",
+    ),
 )
 
 WEIGHT_BY_ID: dict[str, WeightSpec] = {w.id: w for w in WEIGHT_REGISTRY}
+_WEIGHT_KNOWN_ENGINES: frozenset[str] = frozenset(
+    e for spec in WEIGHT_REGISTRY for e in spec.engines
+)
 
 
 def _repo_root() -> Path:
@@ -229,7 +728,7 @@ def default_weights_dir(explicit: Path | str | None = None) -> Path:
 
 def _normalize_engine_filter(engine: str) -> str:
     key = engine.strip().lower()
-    if key in ("all", "vprot-mpnn"):
+    if key in ("all", "vprot-mpnn") or key in _WEIGHT_KNOWN_ENGINES:
         return key
     return normalize_engine_name(key)
 
@@ -427,7 +926,7 @@ def _safe_extract_zip(archive: Path, dest_dir: Path) -> list[Path]:
 
 def pack_weight(spec: WeightSpec, raw_path: Path, target_path: Path) -> None:
     """Convert raw checkpoint/archive at `raw_path` into cuDesign runtime format at `target_path`."""
-    if not raw_path.is_file():
+    if spec.packer != "colabfold_fetch" and not raw_path.is_file():
         raise FileNotFoundError(f"Raw checkpoint not found for '{spec.id}': {raw_path}")
 
     if spec.needs_torch and importlib.util.find_spec("torch") is None:
@@ -459,6 +958,56 @@ def pack_weight(spec: WeightSpec, raw_path: Path, target_path: Path) -> None:
         if not extracted:
             raise RuntimeError(f"No files extracted from {raw_path}")
         print(f"    extracted {len(extracted)} files -> {target_path}")
+    elif spec.packer == "colabfold_fetch":
+        from vprot.design.boltzgen.runner import find_colabfold_cuda_binary
+
+        fetch_bin = find_colabfold_cuda_binary("fetch-weights")
+        if fetch_bin is None:
+            raise FileNotFoundError(
+                "fetch-weights binary not found; build with `bash third_party/colabfold-cuda/build.sh featurise`."
+            )
+        cf_name = spec.cf_model_name or spec.id.removeprefix("cf_")
+        localfold_root = target_path.parent
+        localfold_root.mkdir(parents=True, exist_ok=True)
+        cmd = [str(fetch_bin), f"--weights-dir={localfold_root}", cf_name]
+        proc = subprocess.run(cmd, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"fetch-weights failed for '{cf_name}' (rc={proc.returncode})")
+    elif spec.packer.startswith("script_"):
+        script_map = {
+            "script_esmc": ("pack_esmc.py", "--ckpt"),
+            "script_progen2": ("pack_progen2.py", "--model-dir"),
+            "script_esm_if1": ("pack_esm_if1.py", "--ckpt"),
+            "script_caliby": ("pack_caliby.py", "--ckpt"),
+            "script_rfdiff1": ("pack_rfdiff1.py", "--ckpt"),
+            "script_pxdesign": ("pack_pxdesign.py", "--ckpt"),
+            "script_atlasfold": ("pack_atlasfold.py", "--ckpt"),
+            "script_genie3": ("pack_genie3.py", "--ckpt"),
+            "script_rfd3": ("pack_rfd3.py", "--ckpt"),
+            "script_complexa": ("pack_complexa.py", "--ckpt"),
+            "script_ef2inv": ("pack_ef2inv.py", "--ckpt"),
+        }
+        entry = script_map.get(spec.packer)
+        if entry is None:
+            raise ValueError(f"Unknown script weight packer: {spec.packer!r}")
+        script_name, input_flag = entry
+        script_path = Path(__file__).resolve().parent / "_packers" / script_name
+        if not script_path.is_file():
+            raise FileNotFoundError(f"Packer module not found: {script_path}")
+        in_arg = raw_path.parent if input_flag == "--model-dir" else raw_path
+        if spec.packer == "script_progen2":
+            cfg_path = raw_path.parent / "config.json"
+            if not cfg_path.is_file():
+                raise FileNotFoundError(
+                    f"Missing config.json beside {raw_path} required by vprot/_packers/pack_progen2.py; "
+                    "run `vprot weights setup --engine vprot-progen2` to fetch both files."
+                )
+        proc = subprocess.run(
+            [sys.executable, str(script_path), input_flag, str(in_arg), "--out", str(target_path)],
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Packer vprot/_packers/{script_name} failed for '{spec.id}' (rc={proc.returncode})")
     elif spec.packer == "none":
         target_path.parent.mkdir(parents=True, exist_ok=True)
         if raw_path.resolve() != target_path.resolve():
@@ -517,8 +1066,9 @@ def setup_weights(
 
         use_local = local_src is not None and local_src.is_file()
         src_path = local_src if use_local else raw
-        need_download = (not pack_only) and (not use_local) and (force or not raw.is_file())
-        need_pack = not download_only
+        is_cf_fetch = spec.packer == "colabfold_fetch"
+        need_download = (not pack_only) and (not use_local) and (is_cf_fetch or force or not raw.is_file())
+        need_pack = (not download_only) or is_cf_fetch
 
         plan = {
             "id": spec.id,
@@ -546,6 +1096,18 @@ def setup_weights(
             printed_notice = True
 
         lic_suffix = f" ({spec.license_url})" if spec.license_url else ""
+        if is_cf_fetch:
+            if pack_only:
+                raise RuntimeError(f"'{spec.id}' uses colabfold-cuda fetch-weights; run `vprot weights setup` instead of `pack`.")
+            print(
+                f"[weights] Fetching {spec.id} (~{spec.approx_size_mb} MB) via colabfold-cuda fetch-weights\n"
+                f"          Upstream license: {spec.license_note}{lic_suffix}",
+                flush=True,
+            )
+            pack_weight(spec, target, target)
+            actions.append(plan)
+            continue
+
         if need_download:
             print(
                 f"[weights] Downloading {spec.id} (~{spec.approx_size_mb} MB) from {spec.url}\n"
@@ -553,6 +1115,13 @@ def setup_weights(
                 flush=True,
             )
             _download_file(spec.url, raw)
+
+        if spec.packer == "script_progen2" and not pack_only:
+            cfg_path = raw.parent / "config.json"
+            if force or not cfg_path.is_file():
+                cfg_url = spec.url.rsplit("/", 1)[0] + "/config.json"
+                print(f"[weights] Downloading sibling config.json for {spec.id} from {cfg_url}", flush=True)
+                _download_file(cfg_url, cfg_path, quiet=True)
 
         if need_pack:
             if not need_download:

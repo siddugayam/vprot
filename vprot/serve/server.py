@@ -24,7 +24,22 @@ from vprot.serve.batcher import (
     estimate_sequences_length,
 )
 from vprot.serve.vram_manager import ModelPool, VramBudgetError, resolve_model_name
-from vprot.serve.workers import WorkerError, build_default_worker_factory
+from vprot.serve.workers import CF_AF3_MODEL_DIALECTS, WorkerError, build_default_worker_factory
+
+_SEQUENCE_FOLD_MODELS: frozenset[str] = frozenset(
+    (*CF_AF3_MODEL_DIALECTS.keys(), "vprot-af2", "vprot-esmfold2")
+)
+_PLM_MODELS: frozenset[str] = frozenset({"vprot-esmc", "vprot-progen2"})
+_INVERSE_FOLD_MODELS: frozenset[str] = frozenset(
+    {
+        "vprot-mpnn",
+        "vprot-solublempnn",
+        "vprot-abmpnn",
+        "vprot-boltzif",
+        "vprot-esm-if1",
+        "vprot-caliby",
+    }
+)
 
 _MAX_HEADER_BYTES = 64 * 1024
 _MAX_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB for large multi-chain complexes
@@ -205,9 +220,41 @@ def _build_openapi_spec() -> dict[str, Any]:
             "/v1/models/{model}/unload": {"post": {"summary": "Unload a resident GPU model daemon"}},
             "/v1/models/trim": {"post": {"summary": "Trim VMM physical scratch pages across idle daemons"}},
             "/v1/relax": {"post": {"summary": "vprot-relax native Amber99SB GPU relaxation + optional interface scoring"}},
-            "/v1/inverse-fold": {"post": {"summary": "vprot-mpnn / vprot-solublempnn / vprot-abmpnn / vprot-boltzif inverse folding"}},
-            "/v1/fold": {"post": {"summary": "Structure prediction via resident vprot-rf2, vprot-boltz2, or vprot-af2"}},
-            "/v1/design": {"post": {"summary": "Binder design via vprot-rfantibody, vprot-boltzgen, vprot-bindcraft2, vprot-germinal, or vprot-germinal-multi"}},
+            "/v1/inverse-fold": {
+                "post": {
+                    "summary": (
+                        "Inverse folding & scoring via vprot-mpnn, vprot-solublempnn, vprot-abmpnn, "
+                        "vprot-boltzif, vprot-esm-if1, or vprot-caliby"
+                    )
+                }
+            },
+            "/v1/fold": {
+                "post": {
+                    "summary": (
+                        "Structure prediction via resident vprot-rf2, vprot-af2ig, vprot-af2, vprot-esmfold2, "
+                        "vprot-atlasfold, or any cf-af3 dialect (vprot-boltz2, vprot-af3, vprot-openfold3, "
+                        "vprot-chai1, vprot-protenix2, vprot-rf3, vprot-openbind0, vprot-opendde, "
+                        "vprot-opendde2, vprot-intellifold2, vprot-mol1, vprot-helico)"
+                    )
+                }
+            },
+            "/v1/embed": {
+                "post": {
+                    "summary": (
+                        "Protein language model embeddings, log-likelihood scoring, and generation "
+                        "via resident vprot-esmc or vprot-progen2"
+                    )
+                }
+            },
+            "/v1/design": {
+                "post": {
+                    "summary": (
+                        "Binder & backbone design via vprot-rfantibody, vprot-rfdiff1, vprot-rfd3, "
+                        "vprot-pxdesign, vprot-genie3, vprot-complexa, vprot-ef2inv, vprot-mosaic, "
+                        "vprot-boltzgen, vprot-bindcraft2, vprot-germinal, or vprot-germinal-multi"
+                    )
+                }
+            },
         },
     }
 
@@ -492,12 +539,68 @@ class VProtServer:
     async def handle_inverse_fold(self, body: dict[str, Any]) -> dict[str, Any]:
         model_raw = str(body.get("model", "vprot-mpnn"))
         canonical = resolve_model_name(model_raw)
-        if canonical not in ("vprot-mpnn", "vprot-solublempnn", "vprot-abmpnn", "vprot-boltzif"):
+        if canonical not in _INVERSE_FOLD_MODELS:
             raise ValueError(f"Unsupported inverse-fold model: {model_raw!r}")
 
         num_seqs = int(body.get("num_seqs", body.get("B", 1)))
         if num_seqs < 1 or num_seqs > 512:
             raise ValueError("num_seqs must be in [1, 512]")
+
+        if canonical in ("vprot-esm-if1", "vprot-caliby"):
+            op = str(body.get("op", "design")).strip().lower()
+            if op not in ("design", "score"):
+                raise ValueError(f"{canonical} supports op='design' or op='score', got {op!r}")
+
+            pdb_text = body.get("pdb")
+            pdb_path = body.get("pdb_path")
+            pdbs = body.get("pdbs")
+            if canonical == "vprot-caliby" and pdbs:
+                if not isinstance(pdbs, list) or not pdbs or len(pdbs) > 32:
+                    raise ValueError("vprot-caliby ensemble requires 'pdbs' list with 1..32 entries")
+                validated_pdbs: list[str] = []
+                for p in pdbs:
+                    ps = str(p)
+                    if "\n" not in ps:
+                        ps = self._validate_read_path(ps, "pdbs[]")
+                    validated_pdbs.append(ps)
+                first = validated_pdbs[0]
+                length = await asyncio.to_thread(
+                    estimate_pdb_length,
+                    pdb_text=first if "\n" in first else None,
+                    pdb_path=None if "\n" in first else first,
+                )
+                req: dict[str, Any] = {"op": op, "pdbs": validated_pdbs}
+            else:
+                if not pdb_text and not pdb_path:
+                    raise ValueError(f"POST /v1/inverse-fold with {canonical} requires 'pdb' or 'pdb_path'")
+                if pdb_path:
+                    pdb_path = self._validate_read_path(pdb_path, "pdb_path")
+                length = await asyncio.to_thread(estimate_pdb_length, pdb_text=pdb_text, pdb_path=pdb_path)
+                req = {"op": op}
+                if pdb_text:
+                    req["pdb"] = str(pdb_text)
+                else:
+                    req["pdb_path"] = str(pdb_path)
+
+            if op == "score":
+                seq = body.get("sequence") or body.get("seq")
+                if seq is not None:
+                    req["seq"] = str(seq)
+                if body.get("chain"):
+                    req["chain"] = str(body["chain"])
+            else:
+                default_temp = 1.0 if canonical == "vprot-esm-if1" else 0.01
+                req["num_seqs"] = num_seqs
+                req["temp"] = float(body["temp"]) if body.get("temp") is not None else default_temp
+                req["seed"] = int(body.get("seed", 42))
+                if "greedy" in body and body["greedy"] is not None:
+                    req["greedy"] = bool(body["greedy"])
+                if body.get("omit"):
+                    req["omit"] = str(body["omit"])
+                for opt_key in ("chain", "chains_to_design", "design_positions"):
+                    if body.get(opt_key):
+                        req[opt_key] = str(body[opt_key])
+            return await self.batcher.submit(canonical, op, req, length=length, coalesce=False)
 
         if canonical == "vprot-boltzif":
             fixture_dir = body.get("fixture_dir")
@@ -540,8 +643,8 @@ class VProtServer:
                 "design_positions": str(body.get("design_positions", "")),
                 "binder_chain": str(body.get("binder_chain", "B")),
                 "num_seqs": num_seqs,
-                "temp": float(body.get("temp", 0.1)),
-                "omit": str(body.get("omit", "CX")),
+                "temp": float(body["temp"]) if body.get("temp") is not None else 0.1,
+                "omit": str(body["omit"]) if body.get("omit") is not None else "CX",
                 "seed": int(body.get("seed", 42)),
                 "greedy": bool(body.get("greedy", False)),
             }
@@ -559,11 +662,11 @@ class VProtServer:
         req = {
             "op": "design",
             "num_seqs": num_seqs,
-            "temp": float(body.get("temp", 0.1)),
-            "omit": str(body.get("omit", "CX")),
+            "temp": float(body["temp"]) if body.get("temp") is not None else 0.1,
+            "omit": str(body["omit"]) if body.get("omit") is not None else "CX",
             "seed": int(body.get("seed", 42)),
         }
-        if "greedy" in body:
+        if "greedy" in body and body["greedy"] is not None:
             req["greedy"] = bool(body["greedy"])
         if pdb_text:
             req["pdb"] = str(pdb_text)
@@ -573,6 +676,87 @@ class VProtServer:
             if body.get(opt_key):
                 req[opt_key] = str(body[opt_key])
         return await self.batcher.submit(canonical, "design", req, length=length, coalesce=True)
+
+    async def handle_embed(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Handle `POST /v1/embed` for native CUDA pLMs (`vprot-esmc`, `vprot-progen2`)."""
+        model_raw = str(body.get("model", "vprot-esmc"))
+        canonical = resolve_model_name(model_raw)
+        if canonical not in _PLM_MODELS:
+            raise ValueError(
+                f"Model {model_raw!r} does not support /v1/embed (use {', '.join(sorted(_PLM_MODELS))})"
+            )
+
+        op = str(body.get("op", "embed")).strip().lower()
+        allowed_ops = ("embed", "score") if canonical == "vprot-esmc" else ("embed", "score", "generate")
+        if op not in allowed_ops:
+            raise ValueError(f"{canonical} supports op in {allowed_ops}, got {op!r}")
+
+        if op == "generate":
+            prompt = str(body.get("prompt", "1"))
+            max_new_tokens = int(body.get("max_new_tokens", 128))
+            num_samples = int(body.get("num_samples", 1))
+            if not (1 <= max_new_tokens <= 4096):
+                raise ValueError("max_new_tokens must be in [1, 4096]")
+            if not (1 <= num_samples <= 64):
+                raise ValueError("num_samples must be in [1, 64]")
+            req: dict[str, Any] = {
+                "op": "generate",
+                "prompt": prompt,
+                "max_new_tokens": max_new_tokens,
+                "num_samples": num_samples,
+                "temperature": float(body.get("temperature", body.get("temp", 1.0))),
+                "top_p": float(body.get("top_p", 0.95)),
+                "top_k": int(body.get("top_k", 0)),
+                "seed": int(body.get("seed", 42)),
+                "greedy": bool(body.get("greedy", False)),
+            }
+            est_len = max(1, len(prompt) + max_new_tokens)
+            return await self.batcher.submit(canonical, "generate", req, length=est_len, coalesce=False)
+
+        single_seq = body.get("sequence")
+        seq_list = body.get("sequences")
+        if single_seq is None and not seq_list:
+            raise ValueError(f"POST /v1/embed (op={op!r}) requires 'sequence' or non-empty 'sequences'")
+
+        req = {"op": op}
+        if single_seq is not None and not seq_list:
+            if not isinstance(single_seq, str) or not single_seq.strip():
+                raise ValueError("'sequence' must be a non-empty string")
+            s_clean = single_seq.strip()
+            req["sequence"] = s_clean
+            est_len = len(s_clean)
+        else:
+            if not isinstance(seq_list, list) or not seq_list:
+                raise ValueError("'sequences' must be a non-empty list of strings")
+            cleaned: list[str] = []
+            for item in seq_list:
+                if isinstance(item, dict) and isinstance(item.get("sequence"), str):
+                    s = item["sequence"].strip()
+                elif isinstance(item, str):
+                    s = item.strip()
+                else:
+                    raise ValueError("Each entry in 'sequences' must be a string")
+                if not s:
+                    raise ValueError("Entries in 'sequences' must be non-empty")
+                cleaned.append(s)
+            req["sequences"] = cleaned
+            est_len = max(len(s) for s in cleaned)
+
+        if op == "embed":
+            pool = str(body.get("pool", "mean")).strip().lower()
+            if pool not in ("mean", "cls", "last", "none"):
+                raise ValueError(f"pool must be one of 'mean', 'cls', 'last', 'none', got {pool!r}")
+            req["layer"] = int(body.get("layer", -1))
+            req["pool"] = pool
+        elif op == "score":
+            if "masked" in body and body["masked"] is not None:
+                req["masked"] = bool(body["masked"])
+            if "bidirectional" in body and body["bidirectional"] is not None:
+                req["bidirectional"] = bool(body["bidirectional"])
+            if "add_bos_eos" in body and body["add_bos_eos"] is not None:
+                req["add_bos_eos"] = bool(body["add_bos_eos"])
+
+        return await self.batcher.submit(canonical, op, req, length=est_len, coalesce=False)
 
     async def handle_fold(self, body: dict[str, Any]) -> dict[str, Any]:
         model_raw = str(body.get("model", "vprot-boltz2"))
@@ -587,7 +771,7 @@ class VProtServer:
             out_pdb = body.get("out_pdb")
             if out_pdb:
                 out_pdb = self._validate_write_path(out_pdb, "out_pdb")
-            recycles = int(body.get("recycles", 10))
+            recycles = int(body["recycles"]) if body.get("recycles") is not None else 10
             if recycles < 0 or recycles > 50:
                 raise ValueError("recycles must be in [0, 50]")
             length = await asyncio.to_thread(estimate_pdb_length, pdb_text=pdb_text, pdb_path=pdb_path)
@@ -606,7 +790,102 @@ class VProtServer:
                 req["out_pdb"] = out_pdb
             return await self.batcher.submit("vprot-rf2", "rf2", req, length=length, coalesce=False)
 
-        if canonical in ("vprot-boltz2", "vprot-af2"):
+        if canonical == "vprot-af2ig":
+            pdb_text = body.get("pdb")
+            pdb_path = body.get("pdb_path")
+            if not pdb_text and not pdb_path:
+                raise ValueError("vprot-af2ig requires 'pdb' or 'pdb_path' (binder-target complex)")
+            if pdb_path:
+                pdb_path = self._validate_read_path(pdb_path, "pdb_path")
+            out_pdb = body.get("out_pdb") or body.get("out_path")
+            if out_pdb:
+                out_pdb = self._validate_write_path(out_pdb, "out_pdb")
+            recycles = int(body["recycles"]) if body.get("recycles") is not None else 3
+            if recycles < 0 or recycles > 50:
+                raise ValueError("recycles must be in [0, 50]")
+            op = str(body.get("op", "score")).strip().lower()
+            if op not in ("score", "fold"):
+                raise ValueError(f"vprot-af2ig supports op='score' or op='fold', got {op!r}")
+            length = await asyncio.to_thread(estimate_pdb_length, pdb_text=pdb_text, pdb_path=pdb_path)
+            req = {
+                "op": op,
+                "recycles": recycles,
+                "return_pdb": bool(body.get("return_pdb", not out_pdb)),
+            }
+            if pdb_text:
+                req["pdb"] = str(pdb_text)
+            else:
+                req["pdb_path"] = str(pdb_path)
+            if out_pdb:
+                req["out_pdb"] = out_pdb
+            if body.get("binder_chain"):
+                req["binder_chain"] = str(body["binder_chain"])
+            if body.get("target_chain"):
+                req["target_chain"] = str(body["target_chain"])
+            if body.get("binder_len") is not None:
+                req["binder_len"] = int(body["binder_len"])
+            if body.get("monomer") is not None:
+                req["monomer"] = bool(body["monomer"])
+            if body.get("use_initial_guess") is not None:
+                req["use_initial_guess"] = bool(body["use_initial_guess"])
+            if body.get("max_amide_dist") is not None:
+                req["max_amide_dist"] = float(body["max_amide_dist"])
+            return await self.batcher.submit("vprot-af2ig", op, req, length=length, coalesce=False)
+
+        if canonical == "vprot-atlasfold":
+            single_seq = body.get("sequence")
+            seqs = body.get("sequences") or body.get("chains")
+            if single_seq is None and not seqs:
+                raise ValueError("POST /v1/fold with model='vprot-atlasfold' requires 'sequence' or 'sequences'")
+            req = {
+                "op": "fold",
+                "seed": int(body.get("seed", 42)),
+                "return_pae": bool(body.get("return_pae", False)),
+            }
+            if single_seq is not None and not seqs:
+                if not isinstance(single_seq, str) or not single_seq.strip():
+                    raise ValueError("'sequence' must be a non-empty string")
+                s_clean = single_seq.strip()
+                req["sequence"] = s_clean
+                length = len(s_clean)
+            else:
+                if not isinstance(seqs, list) or not seqs:
+                    raise ValueError("'sequences' must be a non-empty list")
+                req["sequences"] = seqs
+                length = sum(
+                    len(x) if isinstance(x, str) else len(str(x.get("sequence", "")))
+                    for x in seqs
+                    if isinstance(x, (str, dict))
+                ) or 256
+            num_recycles = body.get("num_recycles", body.get("recycles"))
+            if num_recycles is not None:
+                req["num_recycles"] = int(num_recycles)
+            num_samples = body.get("num_samples", body.get("samples"))
+            if num_samples is not None:
+                req["num_samples"] = int(num_samples)
+            num_steps = body.get("num_steps", body.get("steps"))
+            if num_steps is not None:
+                req["num_steps"] = int(num_steps)
+            if body.get("mlm_prob") is not None:
+                req["mlm_prob"] = float(body["mlm_prob"])
+            if body.get("templates"):
+                tmpls = body["templates"]
+                if not isinstance(tmpls, list):
+                    raise ValueError("'templates' must be a list")
+                validated_tmpls: list[Any] = []
+                for t in tmpls:
+                    if isinstance(t, str) and "\n" not in t:
+                        validated_tmpls.append(self._validate_read_path(t, "templates[]"))
+                    elif isinstance(t, dict) and t.get("pdb_path"):
+                        td = dict(t)
+                        td["pdb_path"] = self._validate_read_path(td["pdb_path"], "templates[].pdb_path")
+                        validated_tmpls.append(td)
+                    else:
+                        validated_tmpls.append(t)
+                req["templates"] = validated_tmpls
+            return await self.batcher.submit("vprot-atlasfold", "fold", req, length=length, coalesce=False)
+
+        if canonical in _SEQUENCE_FOLD_MODELS:
             seqs = body.get("sequences") or body.get("chains")
             if not seqs or not isinstance(seqs, list):
                 raise ValueError(f"POST /v1/fold with model='{canonical}' requires a non-empty 'sequences' list")
@@ -614,30 +893,423 @@ class VProtServer:
             if out_path:
                 out_path = self._validate_write_path(out_path, "out_path")
             length = estimate_sequences_length(seqs)
+            use_defaults = bool(body.get("defaults", False))
             req = {
                 "op": "fold",
                 "sequences": seqs,
                 "name": body.get("name"),
                 "seed": int(body.get("seed", 42)),
-                "recycles": int(body.get("recycles", 3)),
-                "samples": int(body.get("samples", 1)),
-                "steps": int(body.get("steps", 200)),
                 "return_structure": body.get("return_structure", not out_path),
             }
+            if body.get("recycles") is not None:
+                req["recycles"] = int(body["recycles"])
+            elif not use_defaults:
+                req["recycles"] = 3
+            if body.get("samples") is not None:
+                req["samples"] = int(body["samples"])
+            elif not use_defaults:
+                req["samples"] = 1
+            if body.get("steps") is not None:
+                req["steps"] = int(body["steps"])
+            elif not use_defaults:
+                req["steps"] = 200
             if out_path:
                 req["out_path"] = out_path
             if body.get("seeds"):
                 req["seeds"] = [int(s) for s in body["seeds"]]
             if body.get("checkpoint"):
                 req["checkpoint"] = str(body["checkpoint"])
+            if body.get("passes") is not None:
+                req["passes"] = int(body["passes"])
+            if body.get("defaults") is not None:
+                req["defaults"] = use_defaults
+            if body.get("msa_draw"):
+                req["msa_draw"] = str(body["msa_draw"])
+            if body.get("inputs_window") is not None:
+                req["inputs_window"] = int(body["inputs_window"])
+            if body.get("constraints"):
+                req["constraints"] = body["constraints"]
+            if body.get("bonded_atom_pairs"):
+                req["bonded_atom_pairs"] = body["bonded_atom_pairs"]
+            if body.get("contacts"):
+                req["contacts"] = self._validate_read_path(body["contacts"], "contacts")
+            if body.get("contacts_top") is not None:
+                req["contacts_top"] = int(body["contacts_top"])
             return await self.batcher.submit(canonical, "fold", req, length=length, coalesce=False)
 
-        raise ValueError(
-            f"Model {model_raw!r} does not support /v1/fold (use vprot-rf2, vprot-boltz2, or vprot-af2)"
-        )
+        supported = ", ".join(sorted((*_SEQUENCE_FOLD_MODELS, "vprot-rf2", "vprot-af2ig", "vprot-atlasfold")))
+        raise ValueError(f"Model {model_raw!r} does not support /v1/fold (supported: {supported})")
 
     async def handle_design(self, body: dict[str, Any]) -> dict[str, Any]:
         engine_raw = str(body.get("engine", body.get("model", "vprot-rfantibody"))).strip().lower()
+        if engine_raw == "vprot-rfdiff1":
+            contig = body.get("contig") or body.get("contigs")
+            if not contig:
+                raise ValueError("vprot-rfdiff1 design requires 'contig' (e.g. '100-100' or 'A1-100/0 70-100')")
+            pdb_text = body.get("pdb")
+            pdb_path = body.get("pdb_path") or body.get("target")
+            if pdb_path:
+                pdb_path = self._validate_read_path(pdb_path, "pdb_path")
+            out_dir = body.get("out_dir")
+            if out_dir:
+                out_dir = self._validate_write_path(out_dir, "out_dir")
+            num_designs = int(body.get("num_designs", 1))
+            steps = int(body.get("steps", 50))
+            if not (1 <= num_designs <= 256):
+                raise ValueError("num_designs must be in [1, 256]")
+            if not (1 <= steps <= 500):
+                raise ValueError("vprot-rfdiff1 steps must be in [1, 500]")
+            est_len = (
+                await asyncio.to_thread(estimate_pdb_length, pdb_text=pdb_text, pdb_path=pdb_path)
+                if (pdb_text or pdb_path)
+                else 128
+            )
+            req = {
+                "op": "design",
+                "contig": str(contig),
+                "num_designs": num_designs,
+                "steps": steps,
+                "seed": int(body.get("seed", 42)),
+                "noise_scale_ca": float(body.get("noise_scale_ca", body.get("noise_scale", 1.0))),
+                "noise_scale_frame": float(body.get("noise_scale_frame", body.get("noise_scale", 1.0))),
+                "use_cuda_graph": bool(body.get("use_cuda_graph", True)),
+                "return_pdb": bool(body.get("return_pdb", not out_dir)),
+            }
+            if body.get("hotspots") is not None:
+                hs = body["hotspots"]
+                req["hotspots"] = [str(x) for x in hs] if isinstance(hs, list) else str(hs)
+            if body.get("inpaint_seq"):
+                req["inpaint_seq"] = str(body["inpaint_seq"])
+            if body.get("length"):
+                req["length"] = str(body["length"])
+            if pdb_text:
+                req["pdb"] = str(pdb_text)
+            elif pdb_path:
+                req["pdb_path"] = str(pdb_path)
+            if out_dir:
+                req["out_dir"] = out_dir
+            return await self.batcher.submit("vprot-rfdiff1", "design", req, length=est_len, coalesce=False)
+
+        if engine_raw == "vprot-mosaic":
+            target_seq = body.get("target_sequence")
+            if not target_seq or not isinstance(target_seq, str) or not target_seq.strip():
+                raise ValueError("vprot-mosaic design requires non-empty 'target_sequence'")
+            binder_length = int(body.get("binder_length", body.get("binder_len", 80)))
+            steps = int(body.get("steps", 75))
+            steps2 = int(body.get("steps2", 50))
+            recycles = int(body.get("recycles", 1))
+            if not (1 <= binder_length <= 2048):
+                raise ValueError("binder_length must be in [1, 2048]")
+            if not (1 <= steps <= 1000):
+                raise ValueError("vprot-mosaic steps must be in [1, 1000]")
+            if not (0 <= steps2 <= 1000):
+                raise ValueError("vprot-mosaic steps2 must be in [0, 1000]")
+            if not (0 <= recycles <= 20):
+                raise ValueError("recycles must be in [0, 20]")
+
+            req = {
+                "op": "design",
+                "target_sequence": target_seq.strip(),
+                "binder_length": binder_length,
+                "steps": steps,
+                "steps2": steps2,
+                "stepsize": float(body.get("stepsize", 0.1)),
+                "stepsize2": float(body.get("stepsize2", 0.5)),
+                "scale": float(body.get("scale", 1.0)),
+                "scale2": float(body.get("scale2", 1.5)),
+                "momentum": float(body.get("momentum", 0.0)),
+                "recycles": recycles,
+                "seed": int(body.get("seed", 0)),
+            }
+            if body.get("epitope"):
+                ep = body["epitope"]
+                req["epitope"] = ",".join(str(x) for x in ep) if isinstance(ep, list) else str(ep)
+            for wkey, wdef in (
+                ("w_bt_contact", 2.0),
+                ("w_within_contact", 1.0),
+                ("w_rg", 0.0),
+                ("w_helix", 0.0),
+                ("w_plddt", 0.0),
+                ("w_pae", 0.0),
+                ("w_iptm", 0.0),
+            ):
+                if wkey in body and body[wkey] is not None:
+                    req[wkey] = float(body[wkey])
+                else:
+                    req[wkey] = wdef
+            out_dir = body.get("out_dir")
+            if out_dir:
+                req["out_dir"] = self._validate_write_path(out_dir, "out_dir")
+            est_len = len(target_seq.strip()) + binder_length
+            return await self.batcher.submit("vprot-mosaic", "design", req, length=est_len, coalesce=False)
+
+        if engine_raw == "vprot-ef2inv":
+            target_seq = body.get("target_sequence")
+            if not target_seq or not isinstance(target_seq, str) or not target_seq.strip():
+                raise ValueError("vprot-ef2inv design requires non-empty 'target_sequence'")
+            binder_len = int(body.get("binder_len", body.get("binder_length", 80)))
+            steps = int(body.get("steps", 150))
+            lm_passes = int(body.get("lm_passes", 4))
+            if not (1 <= binder_len <= 2048):
+                raise ValueError("binder_len must be in [1, 2048]")
+            if not (1 <= steps <= 1000):
+                raise ValueError("vprot-ef2inv steps must be in [1, 1000]")
+            if not (0 <= lm_passes <= 32):
+                raise ValueError("lm_passes must be in [0, 32]")
+
+            req = {
+                "op": "design",
+                "target_sequence": target_seq.strip(),
+                "prompt": str(body.get("prompt", "minibinder")),
+                "binder_len": binder_len,
+                "steps": steps,
+                "seed": int(body.get("seed", 0)),
+                "lr": float(body.get("lr", 0.1)),
+                "temp_min": float(body.get("temp_min", 0.01)),
+                "plm_weight": float(body.get("plm_weight", 0.15)),
+                "lm_passes": lm_passes,
+                "lm_dropout": float(body.get("lm_dropout", 0.5)),
+                "compat_drop_rope_grad": bool(body.get("compat_drop_rope_grad", False)),
+            }
+            if body.get("hotspots") is not None:
+                hs = body["hotspots"]
+                req["hotspots"] = [str(x) for x in hs] if isinstance(hs, list) else [x.strip() for x in str(hs).split(",") if x.strip()]
+            if body.get("binder_sequence"):
+                req["binder_sequence"] = str(body["binder_sequence"])
+            out_dir = body.get("out_dir")
+            if out_dir:
+                req["out_dir"] = self._validate_write_path(out_dir, "out_dir")
+            est_len = len(target_seq.strip()) + binder_len
+            return await self.batcher.submit("vprot-ef2inv", "design", req, length=est_len, coalesce=False)
+
+        if engine_raw == "vprot-complexa":
+            op = str(body.get("op", "design")).strip().lower()
+            if op not in ("design", "decode"):
+                raise ValueError(f"vprot-complexa supports op='design' or op='decode', got {op!r}")
+            out_dir = body.get("out_dir")
+            if out_dir:
+                out_dir = self._validate_write_path(out_dir, "out_dir")
+            else:
+                wroot = self.config.work_root or (Path.cwd() / "tmp" / "vprot_serve" / "complexa")
+                wroot.mkdir(parents=True, exist_ok=True)
+                out_dir = str(wroot / f"complexa_{uuid.uuid4().hex[:8]}")
+
+            if op == "decode":
+                ca_file = body.get("ca_nm_file")
+                z_file = body.get("z_latent_file")
+                n_res = int(body.get("n_res", 0))
+                batch_size = int(body.get("batch_size", 1))
+                if not ca_file or not z_file or not (1 <= n_res <= 2048):
+                    raise ValueError("vprot-complexa decode requires 'ca_nm_file', 'z_latent_file', and 1 <= n_res <= 2048")
+                if not (1 <= batch_size <= 64):
+                    raise ValueError("batch_size must be in [1, 64]")
+                req = {
+                    "op": "decode",
+                    "ca_nm_file": self._validate_read_path(ca_file, "ca_nm_file"),
+                    "z_latent_file": self._validate_read_path(z_file, "z_latent_file"),
+                    "n_res": n_res,
+                    "batch_size": batch_size,
+                    "out_dir": out_dir,
+                }
+                return await self.batcher.submit("vprot-complexa", "decode", req, length=n_res, coalesce=False)
+
+            binder_length = int(body.get("binder_length", 80))
+            if not (1 <= binder_length <= 2048):
+                raise ValueError("binder_length must be in [1, 2048]")
+            n_designs = int(body.get("n_designs", body.get("num_designs", 1)))
+            batch_size = int(body.get("batch_size", min(max(1, n_designs), 4)))
+            steps = int(body.get("steps", 400))
+            if not (1 <= n_designs <= 256):
+                raise ValueError("n_designs must be in [1, 256]")
+            if not (1 <= batch_size <= 64):
+                raise ValueError("batch_size must be in [1, 64]")
+            if not (1 <= steps <= 1000):
+                raise ValueError("vprot-complexa steps must be in [1, 1000]")
+
+            req = {
+                "op": "design",
+                "binder_length": binder_length,
+                "out_dir": out_dir,
+                "n_designs": n_designs,
+                "batch_size": batch_size,
+                "steps": steps,
+                "sampling_mode": str(body.get("sampling_mode", "sc")),
+                "self_cond": bool(body.get("self_cond", True)),
+                "seed": int(body.get("seed", 42)),
+                "use_cuda_graph": bool(body.get("use_cuda_graph", True)),
+            }
+            est_len = binder_length
+            target_pdb = body.get("target_pdb") or body.get("target") or body.get("pdb_path")
+            if target_pdb:
+                tp = self._validate_read_path(target_pdb, "target_pdb")
+                req["target_pdb"] = tp
+                est_len += await asyncio.to_thread(estimate_pdb_length, pdb_path=tp)
+            if body.get("hotspots"):
+                hs = body["hotspots"]
+                req["hotspots"] = ",".join(str(x) for x in hs) if isinstance(hs, list) else str(hs)
+            if body.get("chains"):
+                req["chains"] = str(body["chains"])
+            return await self.batcher.submit("vprot-complexa", "design", req, length=est_len, coalesce=False)
+
+        if engine_raw == "vprot-rfd3":
+            spec_json = body.get("spec_json")
+            contig = body.get("contig") or body.get("contigs")
+            input_pdb = body.get("input_pdb") or body.get("pdb") or body.get("pdb_path") or body.get("target_pdb")
+            fixture_dir = body.get("fixture_dir")
+            if not (spec_json or contig or input_pdb or fixture_dir):
+                raise ValueError(
+                    "vprot-rfd3 design requires at least one of 'spec_json', 'contig', 'input_pdb', or 'fixture_dir'"
+                )
+            n_designs = int(body.get("n_designs", body.get("num_designs", 1)))
+            steps = int(body.get("steps", 100))
+            if not (1 <= n_designs <= 256):
+                raise ValueError("n_designs must be in [1, 256]")
+            if not (1 <= steps <= 1000):
+                raise ValueError("vprot-rfd3 steps must be in [1, 1000]")
+
+            req = {
+                "op": "design",
+                "n_designs": n_designs,
+                "steps": steps,
+                "seed": int(body.get("seed", 42)),
+                "cfg_scale": float(body.get("cfg_scale", 1.0)),
+                "use_cfg": bool(body.get("use_cfg", False)),
+                "n_recycle": int(body.get("n_recycle", 2)),
+            }
+            est_len = 128
+            if spec_json is not None:
+                if isinstance(spec_json, str) and not spec_json.lstrip().startswith("{"):
+                    spec_json = self._validate_read_path(spec_json, "spec_json")
+                req["spec_json"] = spec_json
+            if contig:
+                req["contig"] = str(contig)
+            if input_pdb:
+                ip = str(input_pdb)
+                if "\n" not in ip:
+                    ip = self._validate_read_path(ip, "input_pdb")
+                    est_len = await asyncio.to_thread(estimate_pdb_length, pdb_path=ip)
+                else:
+                    est_len = await asyncio.to_thread(estimate_pdb_length, pdb_text=ip)
+                req["input_pdb"] = ip
+            if fixture_dir:
+                req["fixture_dir"] = self._validate_read_path(fixture_dir, "fixture_dir")
+            if body.get("hotspots") is not None:
+                hs = body["hotspots"]
+                req["hotspots"] = [str(x) for x in hs] if isinstance(hs, list) else str(hs)
+            if body.get("symmetry"):
+                req["symmetry"] = str(body["symmetry"])
+            return await self.batcher.submit("vprot-rfd3", "design", req, length=est_len, coalesce=False)
+
+        if engine_raw == "vprot-genie3":
+            mode = str(body.get("mode", "uncond")).strip().lower()
+            if mode not in ("uncond", "motif", "binder"):
+                raise ValueError(f"vprot-genie3 mode must be 'uncond', 'motif', or 'binder', got {mode!r}")
+            length = int(body.get("length", 100))
+            if not (1 <= length <= 2048):
+                raise ValueError("vprot-genie3 length must be in [1, 2048]")
+            steps = int(body.get("steps", 100))
+            if not (1 <= steps <= 1000):
+                raise ValueError("vprot-genie3 steps must be in [1, 1000]")
+            n_designs = int(body.get("n_designs", body.get("num_designs", 1)))
+            if not (1 <= n_designs <= 256):
+                raise ValueError("n_designs must be in [1, 256]")
+            sampler = str(body.get("sampler", "ddim")).strip().lower()
+            if sampler not in ("ddim", "ddpm"):
+                raise ValueError(f"vprot-genie3 sampler must be 'ddim' or 'ddpm', got {sampler!r}")
+
+            req = {
+                "op": "design",
+                "mode": mode,
+                "length": length,
+                "steps": steps,
+                "n_designs": n_designs,
+                "batch_size": int(body.get("batch_size", 0)),
+                "seed": int(body.get("seed", 42)),
+                "predict_sequence": bool(body.get("predict_sequence", False)),
+                "eta": float(body.get("eta", 1.0)),
+                "noise_scale": float(body.get("noise_scale", 1.0)),
+                "sampler": sampler,
+            }
+            if body.get("direction_scale") is not None:
+                req["direction_scale"] = float(body["direction_scale"])
+            target_pdb = body.get("target_pdb") or body.get("target") or body.get("pdb") or body.get("pdb_path")
+            est_len = length
+            if target_pdb:
+                tp = str(target_pdb)
+                if "\n" not in tp:
+                    tp = self._validate_read_path(tp, "target_pdb")
+                    est_len += await asyncio.to_thread(estimate_pdb_length, pdb_path=tp)
+                else:
+                    est_len += await asyncio.to_thread(estimate_pdb_length, pdb_text=tp)
+                req["target_pdb"] = tp
+            if body.get("hotspots") is not None:
+                hs = body["hotspots"]
+                req["hotspots"] = [str(x) for x in hs] if isinstance(hs, list) else str(hs)
+            if body.get("motif_config"):
+                mc = str(body["motif_config"])
+                if not mc.lstrip().startswith("{"):
+                    mc = self._validate_read_path(mc, "motif_config")
+                req["motif_config"] = mc
+            return await self.batcher.submit("vprot-genie3", "design", req, length=est_len, coalesce=False)
+
+        if engine_raw == "vprot-pxdesign":
+            fixture_dir = body.get("fixture_dir")
+            target_pdb = body.get("target_pdb") or body.get("target") or body.get("pdb_path")
+            binder_length = body.get("binder_length")
+            if fixture_dir:
+                fixture_dir = self._validate_read_path(fixture_dir, "fixture_dir")
+                est_len = int(body.get("n_token", 128))
+            else:
+                if not target_pdb or binder_length is None:
+                    raise ValueError(
+                        "vprot-pxdesign design requires 'fixture_dir' OR both 'target_pdb' and 'binder_length'"
+                    )
+                target_pdb = self._validate_read_path(target_pdb, "target_pdb")
+                binder_length_int = int(binder_length)
+                if not (1 <= binder_length_int <= 2048):
+                    raise ValueError("binder_length must be in [1, 2048]")
+                t_len = await asyncio.to_thread(estimate_pdb_length, pdb_path=target_pdb)
+                est_len = t_len + binder_length_int
+
+            out_dir = body.get("out_dir")
+            if out_dir:
+                out_dir = self._validate_write_path(out_dir, "out_dir")
+            else:
+                wroot = self.config.work_root or (Path.cwd() / "tmp" / "vprot_serve" / "pxdesign")
+                wroot.mkdir(parents=True, exist_ok=True)
+                out_dir = str(wroot / f"pxdesign_{uuid.uuid4().hex[:8]}")
+
+            num_designs = int(body.get("num_designs", 1))
+            batch_size = int(body.get("batch_size", min(max(1, num_designs), 4)))
+            steps = int(body.get("steps", 400))
+            if not (1 <= num_designs <= 256):
+                raise ValueError("num_designs must be in [1, 256]")
+            if not (1 <= batch_size <= 64):
+                raise ValueError("batch_size must be in [1, 64]")
+            if not (1 <= steps <= 1000):
+                raise ValueError("vprot-pxdesign steps must be in [1, 1000]")
+
+            req = {
+                "op": "design",
+                "out_dir": out_dir,
+                "num_designs": num_designs,
+                "batch_size": batch_size,
+                "steps": steps,
+                "eta_type": str(body.get("eta_type", "piecewise_65")),
+                "seed": int(body.get("seed", 42)),
+                "use_cuda_graph": bool(body.get("use_cuda_graph", True)),
+            }
+            if fixture_dir:
+                req["fixture_dir"] = fixture_dir
+            else:
+                req["target_pdb"] = str(target_pdb)
+                req["binder_length"] = int(binder_length)
+            if body.get("hotspots"):
+                req["hotspots"] = str(body["hotspots"])
+            if body.get("chains"):
+                req["chains"] = str(body["chains"])
+            return await self.batcher.submit("vprot-pxdesign", "design", req, length=est_len, coalesce=False)
+
         if engine_raw == "vprot-rfantibody":
             target = body.get("target")
             framework = body.get("framework")
@@ -653,7 +1325,7 @@ class VProtServer:
             num_designs = int(body.get("num_designs", 1))
             seqs_per_design = int(body.get("seqs_per_design", 1))
             steps = int(body.get("steps", 50))
-            recycles = int(body.get("recycles", 10))
+            recycles = int(body["recycles"]) if body.get("recycles") is not None else 10
             if not (1 <= num_designs <= 256):
                 raise ValueError("num_designs must be in [1, 256]")
             if not (1 <= seqs_per_design <= 64):
@@ -696,7 +1368,7 @@ class VProtServer:
             num_designs = int(body.get("num_designs", 1))
             batch_size = int(body.get("batch_size", min(max(1, num_designs), 4)))
             steps = int(body.get("steps", 50))
-            recycles = int(body.get("recycles", 3))
+            recycles = int(body["recycles"]) if body.get("recycles") is not None else 3
             seqs_per_design = int(body.get("seqs_per_design", 2))
             if not (1 <= num_designs <= 256):
                 raise ValueError("num_designs must be in [1, 256]")
@@ -919,6 +1591,7 @@ class VProtServer:
             "/v1/relax",
             "/v1/inverse-fold",
             "/v1/fold",
+            "/v1/embed",
             "/v1/design",
         ):
             return path
@@ -1162,6 +1835,7 @@ class VProtServer:
                 "/v1/relax": self.handle_relax,
                 "/v1/inverse-fold": self.handle_inverse_fold,
                 "/v1/fold": self.handle_fold,
+                "/v1/embed": self.handle_embed,
                 "/v1/design": self.handle_design,
             }
             handler = route_map.get(path)

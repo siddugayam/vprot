@@ -92,14 +92,21 @@ class PrebuiltFetchTests(unittest.TestCase):
             root.mkdir()
             good_tar = Path(td) / "good.tar.gz"
             with tarfile.open(good_tar, "w:gz") as tf:
-                for rel in ("build/vprot-mpnn", "build/vprot-relax", "third_party/colabfold-cuda/cf-af3"):
+                for rel in (
+                    "build/vprot-mpnn",
+                    "build/vprot-relax",
+                    "build/vprot-genie3",
+                    "build/vprot-mosaic",
+                    "third_party/colabfold-cuda/cf-af3",
+                ):
                     data = f"bin:{rel}".encode("utf-8")
                     info = tarfile.TarInfo(name=rel)
                     info.size = len(data)
                     tf.addfile(info, io.BytesIO(data))
             extracted = fetch_prebuilt.extract_verified_bundle(good_tar, repo_root=root)
-            self.assertEqual(len(extracted), 3)
+            self.assertEqual(len(extracted), 5)
             self.assertEqual((root / "build/vprot-relax").read_bytes(), b"bin:build/vprot-relax")
+            self.assertEqual((root / "build/vprot-genie3").read_bytes(), b"bin:build/vprot-genie3")
 
             bad_tar = Path(td) / "bad.tar.gz"
             with tarfile.open(bad_tar, "w:gz") as tf:
@@ -109,6 +116,14 @@ class PrebuiltFetchTests(unittest.TestCase):
                 tf.addfile(info, io.BytesIO(data))
             with self.assertRaises(RuntimeError):
                 fetch_prebuilt.extract_verified_bundle(bad_tar, repo_root=root)
+
+    def test_bundle_allowlist_matches_native_workflow(self) -> None:
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "native.yml"
+        text = workflow_path.read_text(encoding="utf-8")
+        for rel in fetch_prebuilt.VPROT_BUNDLE_FILES:
+            if rel.startswith("build/"):
+                bin_name = rel.split("/", 1)[1]
+                self.assertIn(bin_name, text, f"{bin_name} missing from native.yml")
 
 
 if __name__ == "__main__":

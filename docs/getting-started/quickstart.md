@@ -107,9 +107,8 @@ vprot/
 │   ├── common/       # Shared backend-agnostic C++ headers (cudw_reader.hpp, serve_ipc.hpp)
 │   ├── cuda/         # Native CUDA backends (common/, mpnn/, boltzgen/, rfantibody/, relax/, bindcraft2/)
 │   └── metal/        # Native Apple Silicon Metal backends (common/, mpnn/, boltzgen/, rfantibody/, relax/, bindcraft2/)
-├── vprot/            # Unified Hub CLI, design/{rfantibody,boltzgen,bindcraft2,germinal,mpnn,relax}, serve/
+├── vprot/            # Unified Hub CLI, design/, serve/, _build/ (build_ext.sh, prebuilt helpers), _packers/ (CUDW weight packers)
 ├── third_party/      # Upstream submodules (RFantibody, boltzgen, BindCraft2, colabfold-cuda, colabfold-metal, germinal, germinal-multi)
-├── scripts/          # Build, DGX Spark setup, and verified prebuilt helpers
 ├── tests/            # Smoke, serving, deterministic oracle parity, and BindCraft2 test suites
 ├── benchmarks/       # Paired upstream-vs-vProt throughput, latency & VRAM harnesses
 ├── LICENSES/         # Upstream / file-specific licenses (AriaxBio-SAL-1.0 for async_stage.py)

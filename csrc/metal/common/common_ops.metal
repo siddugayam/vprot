@@ -1,33 +1,9 @@
 #include <metal_stdlib>
+#include "common_math.metal"
 using namespace metal;
 
-// High-precision FP32 erf(x) (<= 1 ULP / 1.19e-7 max abs error across [-inf, +inf])
-inline float erf_exact(float x) {
-    float sign = (x < 0.0f) ? -1.0f : 1.0f;
-    float ax = fabs(x);
-    float y;
-    if (ax <= 1.0f) {
-        float u = ax * ax;
-        float poly = (((((7.882497106e-05f * u - 8.018854991e-04f) * u + 5.189311942e-03f) * u
-                         - 2.685432880e-02f) * u + 1.128359746e-01f) * u - 3.761262690e-01f) * u
-                     + 1.128379166e+00f;
-        y = ax * poly;
-    } else if (ax < 4.0f) {
-        float t = 1.0f / (1.0f + 0.5f * ax);
-        float poly = (((((((1.293291829e-02f * t + 6.853043571e-02f) * t - 3.846460646e-01f) * t
-                           + 4.798163199e-01f) * t - 5.379354347e-02f) * t + 3.289463005e-01f) * t
-                         + 2.641076755e-01f) * t + 2.843257808e-01f) * t - 1.204025488e-04f;
-        y = 1.0f - poly * exp(-ax * ax);
-    } else {
-        y = 1.0f;
-    }
-    return sign * y;
-}
-
-inline float gelu_exact(float x) {
-    // Matches torch.nn.GELU(approximate='none')
-    return 0.5f * x * (1.0f + erf_exact(x * 0.70710678118654752440f));
-}
+inline float erf_exact(float x) { return vprot_erf_exact(x); }
+inline float gelu_exact(float x) { return vprot_gelu_exact(x); }
 
 struct CastParams {
     uint64_t n;
@@ -371,5 +347,115 @@ kernel void linear_small_m_f16w_kernel(
         if (p.act == 1) v = (v > 0.0f) ? v : 0.0f;
         else if (p.act == 2) v = gelu_exact(v);
         Y[yidx] = v;
+    }
+}
+
+// ============================================================================
+// Canonical Shared Norm & SwiGLU Kernels (reused across v0.3 Metal engines)
+// ============================================================================
+
+struct CommonRmsNormParams {
+    uint32_t rows;
+    uint32_t cols;
+    float eps;
+    int32_t has_weight;
+};
+
+kernel void rmsnorm_f32_kernel(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant CommonRmsNormParams& p [[buffer(3)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]) {
+    if (r >= p.rows) return;
+    device const float* xr = x + uint64_t(r) * uint64_t(p.cols);
+    device float* yr = y + uint64_t(r) * uint64_t(p.cols);
+
+    float sum_sq = 0.0f;
+    for (uint c = tid; c < p.cols; c += tg_size) {
+        float v = xr[c];
+        sum_sq += v * v;
+    }
+    sum_sq = simd_sum(sum_sq);
+
+    threadgroup float smem[32];
+    uint n_simd = (tg_size + 31u) >> 5;
+    if (simd_lane == 0u) smem[simd_id] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        float val = (simd_lane < n_simd) ? smem[simd_lane] : 0.0f;
+        val = simd_sum(val);
+        if (simd_lane == 0u) smem[0] = rsqrt(val / float(p.cols) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = smem[0];
+
+    if (p.has_weight != 0) {
+        for (uint c = tid; c < p.cols; c += tg_size) yr[c] = xr[c] * inv_rms * weight[c];
+    } else {
+        for (uint c = tid; c < p.cols; c += tg_size) yr[c] = xr[c] * inv_rms;
+    }
+}
+
+struct CommonSwiGluSplitParams {
+    uint64_t rows;
+    uint32_t F;
+    int32_t gate_first;  // 1: silu(first)*second (ESM-C/AtlasFold/EF2Inv); 0: silu(second)*first (Complexa)
+};
+
+kernel void swiglu_split_f32_kernel(
+    device const float* h [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant CommonSwiGluSplitParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+    uint64_t F = uint64_t(p.F);
+    uint64_t total = p.rows * F;
+    uint64_t idx = uint64_t(gid);
+    if (idx >= total) return;
+    uint64_t r = idx / F;
+    uint64_t c = idx - r * F;
+    float first = h[r * (2ull * F) + c];
+    float second = h[r * (2ull * F) + F + c];
+    float g = (p.gate_first != 0) ? first : second;
+    float v = (p.gate_first != 0) ? second : first;
+    out[idx] = vprot_silu(g) * v;
+}
+
+kernel void swiglu_split_f16_kernel(
+    device const float* h [[buffer(0)]],
+    device half* out [[buffer(1)]],
+    constant CommonSwiGluSplitParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+    uint64_t F = uint64_t(p.F);
+    uint64_t total = p.rows * F;
+    uint64_t idx = uint64_t(gid);
+    if (idx >= total) return;
+    uint64_t r = idx / F;
+    uint64_t c = idx - r * F;
+    float first = h[r * (2ull * F) + c];
+    float second = h[r * (2ull * F) + F + c];
+    float g = (p.gate_first != 0) ? first : second;
+    float v = (p.gate_first != 0) ? second : first;
+    out[idx] = half(vprot_silu(g) * v);
+}
+
+struct CommonSwiGluPairParams {
+    uint64_t total;
+};
+
+kernel void swiglu_pair_f32_kernel(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant CommonSwiGluPairParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]) {
+    uint64_t idx = uint64_t(gid);
+    if (idx < p.total) {
+        out[idx] = vprot_silu(a[idx]) * b[idx];
     }
 }

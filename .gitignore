@@ -11,6 +11,8 @@ __pycache__/
 # Build outputs & native binaries
 build/
 build_csrc/
+build_af2ig/
+build_mosaic_ffi/
 build_spark/
 dist/
 site/

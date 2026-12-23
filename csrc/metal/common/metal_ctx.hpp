@@ -249,5 +249,23 @@ private:
     Impl* impl_ = nullptr;
 };
 
+// Shared POD parameter structs matching canonical kernels in csrc/metal/common/common_ops.metal.
+struct CommonRmsNormParams {
+    uint32_t rows;
+    uint32_t cols;
+    float eps;
+    int32_t has_weight;
+};
+
+struct CommonSwiGluSplitParams {
+    uint64_t rows;
+    uint32_t F;
+    int32_t gate_first;  // 1: silu(first)*second; 0: silu(second)*first
+};
+
+struct CommonSwiGluPairParams {
+    uint64_t total;
+};
+
 }  // namespace metal
 }  // namespace vprot

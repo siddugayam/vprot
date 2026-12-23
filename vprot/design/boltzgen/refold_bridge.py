@@ -1,11 +1,14 @@
-"""Resident & one-shot Boltz-2 refolding bridge over `third_party/colabfold-cuda/cf-af3`.
+"""Resident & one-shot AF3-dialect refolding bridge over `third_party/colabfold-cuda/cf-af3`.
 
-Supports two modes:
-  1. One-shot standalone refolding (`cf-af3 --model=boltz2 --job=<job.json> --out=<out.cif>`),
+Supports all native `cf-af3 --model=<dialect>` checkpoints (`af3`, `boltz2`, `chai1`,
+`protenix2`, `rosettafold3`, `openbind0`, `opendde`, `opendde_v2`, `intellifold2`,
+`mol1`, `helico`) in two modes:
+  1. One-shot standalone refolding (`cf-af3 --model=<dialect> --job=<job.json> --out=<out.cif>`),
      which featurises and folds in a single process.
-  2. Resident weight-pinned server (`Boltz2RefoldServer`), which launches
-     `cf-af3 --model=boltz2 --serve=<dir>` once so Boltz-2 weights stay resident in VRAM
-     across a batch of designed binders, using `af3-featurise` + atomic `<id>.job` drops.
+  2. Resident weight-pinned server (`Af3DialectRefoldServer`, with backwards-compatible
+     subclass `Boltz2RefoldServer`), which launches `cf-af3 --model=<dialect> --serve=<dir>`
+     once so weights stay resident in VRAM across a batch of folding jobs, using
+     `af3-featurise --family=<dialect>` + atomic `<id>.job` drops.
 """
 
 from __future__ import annotations
@@ -24,6 +27,64 @@ from typing import Any
 from vprot.design.boltzgen.runner import find_colabfold_cuda_binary
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+# All `--model=` checkpoints supported natively by `third_party/colabfold-cuda/cf-af3`
+# (see `third_party/colabfold-cuda/cpp/featurise/fetch.h:af3Models()`).
+CF_AF3_DIALECTS: tuple[str, ...] = (
+    "af3",
+    "boltz2",
+    "chai1",
+    "protenix2",
+    "rosettafold3",
+    "openbind0",
+    "opendde",
+    "opendde_v2",
+    "intellifold2",
+    "mol1",
+    "helico",
+)
+
+_DIALECT_ALIASES: dict[str, str] = {
+    "af3": "af3",
+    "vprot-af3": "af3",
+    "alphafold3": "af3",
+    "boltz2": "boltz2",
+    "vprot-boltz2": "boltz2",
+    "chai1": "chai1",
+    "vprot-chai1": "chai1",
+    "protenix2": "protenix2",
+    "vprot-protenix2": "protenix2",
+    "rosettafold3": "rosettafold3",
+    "rf3": "rosettafold3",
+    "vprot-rf3": "rosettafold3",
+    "openbind0": "openbind0",
+    "vprot-openbind0": "openbind0",
+    # OpenFold3 (`of3-ob` checkpoint) runs via the `openbind0` dialect in `cf-af3`
+    "openfold3": "openbind0",
+    "vprot-openfold3": "openbind0",
+    "opendde": "opendde",
+    "vprot-opendde": "opendde",
+    "opendde_v2": "opendde_v2",
+    "opendde2": "opendde_v2",
+    "vprot-opendde2": "opendde_v2",
+    "intellifold2": "intellifold2",
+    "vprot-intellifold2": "intellifold2",
+    "mol1": "mol1",
+    "vprot-mol1": "mol1",
+    "helico": "helico",
+    "vprot-helico": "helico",
+}
+
+
+def normalize_cf_af3_dialect(dialect: str) -> str:
+    """Normalize a `cf-af3` dialect or `vprot-*` model name to its `--model=` token."""
+    key = str(dialect).strip().lower()
+    resolved = _DIALECT_ALIASES.get(key)
+    if resolved is None:
+        raise ValueError(
+            f"Unsupported cf-af3 dialect {dialect!r}. Supported: {', '.join(CF_AF3_DIALECTS)}"
+        )
+    return resolved
 
 
 def _validate_design_id(design_id: str) -> str:
@@ -74,8 +135,11 @@ def build_af3_job_spec(
     name: str,
     chains: list[dict[str, Any]],
     seeds: list[int] | None = None,
+    *,
+    constraints: list[dict[str, Any]] | None = None,
+    bonded_atom_pairs: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """Construct an AF3/Boltz-2 dialect job JSON consumable by `af3-featurise` & `cf-af3 --job`."""
+    """Construct an AF3-dialect job JSON consumable by `af3-featurise`, `ef2-featurise`, & `cf-af3 --job`."""
     _validate_design_id(name)
     sequences: list[dict[str, Any]] = []
     for ch in chains:
@@ -92,6 +156,8 @@ def build_af3_job_spec(
                 entry["pairedMsa"] = ch["pairedMsa"]
             if "templates" in ch:
                 entry["templates"] = ch["templates"]
+            if "modifications" in ch:
+                entry["modifications"] = ch["modifications"]
             sequences.append({"protein": entry})
         elif kind == "ligand":
             lig: dict[str, Any] = {"id": chain_id}
@@ -103,17 +169,25 @@ def build_af3_job_spec(
                 raise ValueError(f"Ligand chain '{chain_id}' requires 'smiles' or 'ccdCodes'.")
             sequences.append({"ligand": lig})
         elif kind in ("dna", "rna"):
-            sequences.append({kind: {"id": chain_id, "sequence": ch["sequence"]}})
+            nuc: dict[str, Any] = {"id": chain_id, "sequence": ch["sequence"]}
+            if "modifications" in ch:
+                nuc["modifications"] = ch["modifications"]
+            sequences.append({kind: nuc})
         else:
             raise ValueError(f"Unsupported chain kind: {kind!r}")
 
-    return {
+    spec: dict[str, Any] = {
         "name": name,
         "modelSeeds": list(seeds) if seeds else [1],
         "sequences": sequences,
         "dialect": "alphafold3",
         "version": 1,
     }
+    if constraints:
+        spec["constraints"] = list(constraints)
+    if bonded_atom_pairs:
+        spec["bondedAtomPairs"] = list(bonded_atom_pairs)
+    return spec
 
 
 def _load_summary_confidences(out_path: Path) -> dict[str, Any]:
@@ -136,15 +210,18 @@ def refold_oneshot(
     job_spec: dict[str, Any],
     out_path: Path | str,
     *,
+    dialect: str = "boltz2",
     weights_dir: Path | str | None = None,
     recycles: int = 3,
     samples: int = 1,
     steps: int = 200,
     seed: int = 42,
     exact_fp32: bool = False,
+    accept_model_terms: bool = False,
     extra_flags: list[str] | None = None,
 ) -> RefoldResult:
-    """Fold a single design via standalone `cf-af3 --model=boltz2 --job=<json>`."""
+    """Fold a single design via standalone `cf-af3 --model=<dialect> --job=<json>`."""
+    norm_dialect = normalize_cf_af3_dialect(dialect)
     cf_af3 = find_colabfold_cuda_binary("cf-af3")
     if cf_af3 is None:
         raise FileNotFoundError(
@@ -160,7 +237,7 @@ def refold_oneshot(
     try:
         cmd = [
             str(cf_af3),
-            "--model=boltz2",
+            f"--model={norm_dialect}",
             f"--job={job_path}",
             f"--out={out}",
             f"--recycles={recycles}",
@@ -172,6 +249,8 @@ def refold_oneshot(
             cmd.append(f"--weights-dir={weights_dir}")
         if exact_fp32:
             cmd.append("--exact")
+        if accept_model_terms and norm_dialect == "af3":
+            cmd.append("--accept-model-terms=alphafold3")
         if extra_flags:
             cmd.extend(extra_flags)
         from vprot.runtime import native_library_env
@@ -191,14 +270,18 @@ def refold_oneshot(
             pass
 
 
-class Boltz2RefoldServer:
-    """Resident-weight `cf-af3 --model=boltz2 --serve=<dir>` daemon wrapper.
+class Af3DialectRefoldServer:
+    """Resident-weight `cf-af3 --model=<dialect> --serve=<dir>` daemon wrapper.
+
+    Supports every dialect built into `third_party/colabfold-cuda/cf-af3`:
+    `af3`, `boltz2`, `chai1`, `protenix2`, `rosettafold3`, `openbind0` (OpenFold3),
+    `opendde`, `opendde_v2`, `intellifold2`, `mol1`, and `helico`.
 
     Protocol (`third_party/colabfold-cuda/cpp/featurise/standalone.cpp` + `af3/src/common.cuh:serveJobs`):
-      - Server starts via `cf-af3 --model=boltz2 --serve=<dir>` (standalone front-end resolves
-        Boltz-2 bundle/family and starts the resident server, printing `af3: serving <dir>`).
+      - Server starts via `cf-af3 --model=<dialect> --serve=<dir>` (standalone front-end resolves
+        weights/family and starts the resident server, printing `af3: serving <dir>`).
       - Each design is featurised to `<feat_dir>` via
-        `af3-featurise <feat_dir> --no-weights --family=boltz2 --wide-tokens --job=<json>`,
+        `af3-featurise <feat_dir> --no-weights --family=<dialect> --wide-tokens --job=<json>`,
         then submitted by atomically renaming `<dir>/<id>.job.tmp` -> `<dir>/<id>.job`.
       - Completion is signalled by `<dir>/<id>.done` containing the integer exit code.
       - Shutdown sends a job whose first line is `quit`.
@@ -208,20 +291,24 @@ class Boltz2RefoldServer:
         self,
         serve_dir: Path | str,
         *,
+        dialect: str = "boltz2",
         weights_dir: Path | str | None = None,
         recycles: int = 3,
         samples: int = 1,
         steps: int = 200,
         exact_fp32: bool = False,
+        accept_model_terms: bool = False,
         extra_server_flags: list[str] | None = None,
         startup_timeout_s: float = 180.0,
     ) -> None:
+        self.dialect = normalize_cf_af3_dialect(dialect)
         self.serve_dir = Path(serve_dir)
         self.weights_dir = Path(weights_dir) if weights_dir is not None else None
         self.recycles = recycles
         self.samples = samples
         self.steps = steps
         self.exact_fp32 = exact_fp32
+        self.accept_model_terms = accept_model_terms
         self.extra_server_flags = list(extra_server_flags or [])
         self.startup_timeout_s = startup_timeout_s
         self._proc: subprocess.Popen[str] | None = None
@@ -238,7 +325,7 @@ class Boltz2RefoldServer:
         self.serve_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
             str(cf_af3),
-            "--model=boltz2",
+            f"--model={self.dialect}",
             f"--serve={self.serve_dir}",
             f"--recycles={self.recycles}",
             f"--samples={self.samples}",
@@ -248,6 +335,8 @@ class Boltz2RefoldServer:
             cmd.append(f"--weights-dir={self.weights_dir}")
         if self.exact_fp32:
             cmd.append("--exact")
+        if self.accept_model_terms and self.dialect == "af3":
+            cmd.append("--accept-model-terms=alphafold3")
         cmd.extend(self.extra_server_flags)
 
         from vprot.runtime import native_library_env
@@ -269,7 +358,7 @@ class Boltz2RefoldServer:
             if rem_s <= 0:
                 self.stop()
                 raise TimeoutError(
-                    f"cf-af3 server did not report ready within {self.startup_timeout_s}s.\n"
+                    f"cf-af3 ({self.dialect}) server did not report ready within {self.startup_timeout_s}s.\n"
                     + "".join(seen_lines[-20:])
                 )
             ready, _, _ = select.select([fd], [], [], min(0.25, rem_s))
@@ -281,7 +370,7 @@ class Boltz2RefoldServer:
                         return
                 elif self._proc.poll() is not None:
                     raise RuntimeError(
-                        f"cf-af3 server exited early (rc={self._proc.returncode}):\n"
+                        f"cf-af3 ({self.dialect}) server exited early (rc={self._proc.returncode}):\n"
                         + "".join(seen_lines[-20:])
                     )
             elif self._proc.poll() is not None:
@@ -289,7 +378,7 @@ class Boltz2RefoldServer:
                 if rem:
                     seen_lines.append(rem)
                 raise RuntimeError(
-                    f"cf-af3 server exited early (rc={self._proc.returncode}):\n"
+                    f"cf-af3 ({self.dialect}) server exited early (rc={self._proc.returncode}):\n"
                     + "".join(seen_lines[-20:])
                 )
 
@@ -303,11 +392,12 @@ class Boltz2RefoldServer:
         samples: int | None = None,
         steps: int | None = None,
         seed: int | None = None,
+        extra_job_flags: list[str] | None = None,
         timeout_s: float = 600.0,
     ) -> RefoldResult:
         """Submit an already-featurised directory to the resident `cf-af3` server."""
         if self._proc is None or self._proc.poll() is not None:
-            raise RuntimeError("Boltz2RefoldServer is not running.")
+            raise RuntimeError(f"{type(self).__name__} ({self.dialect}) is not running.")
         safe_id = _validate_design_id(design_id)
         feat_str = _validate_no_newlines(str(Path(featurised_dir).resolve()), "featurised_dir")
         out = Path(out_path)
@@ -326,6 +416,9 @@ class Boltz2RefoldServer:
             lines.append(f"--steps={steps}")
         if seed is not None:
             lines.append(f"--seed={seed}")
+        if extra_job_flags:
+            for flg in extra_job_flags:
+                lines.append(_validate_no_newlines(str(flg), "extra_job_flags"))
 
         tmp_job = self.serve_dir / f"{job_id}.job.tmp"
         final_job = self.serve_dir / f"{job_id}.job"
@@ -336,9 +429,21 @@ class Boltz2RefoldServer:
         os.replace(tmp_job, final_job)
 
         deadline = time.monotonic() + timeout_s
+        empty_since: float | None = None
         while time.monotonic() < deadline:
             if done_file.is_file():
-                code = int(done_file.read_text(encoding="utf-8").strip() or "1")
+                try:
+                    raw = done_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    raw = ""
+                if not raw:
+                    now = time.monotonic()
+                    if empty_since is None:
+                        empty_since = now
+                    if now - empty_since < 1.0:
+                        time.sleep(0.02)
+                        continue
+                code = int(raw or "1")
                 conf = _load_summary_confidences(out) if code == 0 else {}
                 return RefoldResult(
                     design_id=safe_id,
@@ -349,7 +454,7 @@ class Boltz2RefoldServer:
                 )
             if self._proc.poll() is not None:
                 raise RuntimeError(
-                    f"cf-af3 server crashed while running job {job_id} (rc={self._proc.returncode})."
+                    f"cf-af3 ({self.dialect}) server crashed while running job {job_id} (rc={self._proc.returncode})."
                 )
             time.sleep(0.02)
         for orphan in (tmp_job, final_job):
@@ -357,7 +462,7 @@ class Boltz2RefoldServer:
                 orphan.unlink(missing_ok=True)
             except OSError:
                 pass
-        raise TimeoutError(f"cf-af3 job {job_id} timed out after {timeout_s}s.")
+        raise TimeoutError(f"cf-af3 ({self.dialect}) job {job_id} timed out after {timeout_s}s.")
 
     def refold_job_spec(
         self,
@@ -369,9 +474,11 @@ class Boltz2RefoldServer:
         samples: int | None = None,
         steps: int | None = None,
         seed: int | None = None,
+        extra_featurise_flags: list[str] | None = None,
+        extra_job_flags: list[str] | None = None,
         timeout_s: float = 600.0,
     ) -> RefoldResult:
-        """Featurise a job JSON with `af3-featurise` and fold it on the resident server."""
+        """Featurise a job JSON with `af3-featurise --family=<dialect>` and fold it on the resident server."""
         featurise = find_colabfold_cuda_binary("af3-featurise")
         if featurise is None:
             raise FileNotFoundError(
@@ -386,22 +493,31 @@ class Boltz2RefoldServer:
         json_path = job_dir / f"{design_id}.json"
         json_path.write_text(json.dumps(job_spec, indent=2), encoding="utf-8")
 
+        fcmd = [
+            str(featurise),
+            str(feat_dir),
+            "--no-weights",
+            f"--family={self.dialect}",
+            "--wide-tokens",
+            f"--job={json_path}",
+        ]
+        if self.weights_dir is not None:
+            local_ccd = self.weights_dir / "ccd" / "components.cif"
+            if local_ccd.is_file():
+                fcmd.append(f"--ccd={local_ccd}")
+        if extra_featurise_flags:
+            fcmd.extend(extra_featurise_flags)
+
         fproc = subprocess.run(
-            [
-                str(featurise),
-                str(feat_dir),
-                "--no-weights",
-                "--family=boltz2",
-                "--wide-tokens",
-                f"--job={json_path}",
-            ],
+            fcmd,
             check=False,
             capture_output=True,
             text=True,
         )
         if fproc.returncode != 0:
             raise RuntimeError(
-                f"af3-featurise failed for {design_id} (rc={fproc.returncode}): {fproc.stderr or fproc.stdout}"
+                f"af3-featurise ({self.dialect}) failed for {design_id} (rc={fproc.returncode}): "
+                f"{fproc.stderr or fproc.stdout}"
             )
         return self.submit_featurised(
             design_id=design_id,
@@ -411,6 +527,7 @@ class Boltz2RefoldServer:
             samples=samples,
             steps=steps,
             seed=seed,
+            extra_job_flags=extra_job_flags,
             timeout_s=timeout_s,
         )
 
@@ -444,9 +561,41 @@ class Boltz2RefoldServer:
                 except OSError:
                     pass
 
-    def __enter__(self) -> Boltz2RefoldServer:
+    def __enter__(self) -> Af3DialectRefoldServer:
         self.start()
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.stop()
+
+
+class Boltz2RefoldServer(Af3DialectRefoldServer):
+    """Backwards-compatible Boltz-2 specialization of `Af3DialectRefoldServer` (`--model=boltz2`)."""
+
+    def __init__(
+        self,
+        serve_dir: Path | str,
+        *,
+        weights_dir: Path | str | None = None,
+        recycles: int = 3,
+        samples: int = 1,
+        steps: int = 200,
+        exact_fp32: bool = False,
+        extra_server_flags: list[str] | None = None,
+        startup_timeout_s: float = 180.0,
+    ) -> None:
+        super().__init__(
+            serve_dir,
+            dialect="boltz2",
+            weights_dir=weights_dir,
+            recycles=recycles,
+            samples=samples,
+            steps=steps,
+            exact_fp32=exact_fp32,
+            extra_server_flags=extra_server_flags,
+            startup_timeout_s=startup_timeout_s,
+        )
+
+    def __enter__(self) -> Boltz2RefoldServer:
+        self.start()
+        return self

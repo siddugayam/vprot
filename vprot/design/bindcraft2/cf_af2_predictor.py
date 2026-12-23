@@ -359,7 +359,21 @@ class CfAf2ServerManager:
                 os.replace(job_tmp, job_file)
 
                 t0 = time.monotonic()
-                while not done_file.is_file():
+                empty_since: float | None = None
+                rc_raw = ""
+                while True:
+                    if done_file.is_file():
+                        try:
+                            rc_raw = done_file.read_text().strip()
+                        except OSError:
+                            rc_raw = ""
+                        if rc_raw:
+                            break
+                        now = time.monotonic()
+                        if empty_since is None:
+                            empty_since = now
+                        elif now - empty_since >= 1.0:
+                            break
                     if self._proc is not None and self._proc.poll() is not None:
                         srv_log = ""
                         try:
@@ -373,7 +387,7 @@ class CfAf2ServerManager:
                         raise TimeoutError(f"cf-af2 timed out after {timeout_s:.1f}s on {model_name}")
                     time.sleep(0.001)
 
-                rc = int(done_file.read_text().strip() or "1")
+                rc = int(rc_raw or "1")
                 if rc != 0:
                     jlog = log_file.read_text(errors="replace") if log_file.is_file() else ""
                     raise RuntimeError(f"cf-af2 job {job_id} ({model_name}) failed rc={rc}:\n{jlog}")

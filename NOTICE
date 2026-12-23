@@ -2,7 +2,7 @@ vProt (formerly cuDesign) — High-Throughput GPU Inference & Design Engine for 
 ========================================================================================================
 
 Original code in `csrc/`, `vprot/` (except where noted below),
-`scripts/`, `benchmarks/`, and `tests/` is licensed under the Apache License, Version 2.0
+`benchmarks/`, and `tests/` is licensed under the Apache License, Version 2.0
 (see `LICENSE`). `vProt` does NOT bundle, mirror, or re-license any model weights.
 Upstream models, submodules, optional runtime libraries, and model parameters downloaded
 by users remain governed solely by their original authors' licenses:
@@ -80,10 +80,65 @@ by users remain governed solely by their original authors' licenses:
     - Author: Sergey Ovchinnikov (`sokrypton`)
     - License: THE BEER-WARE LICENSE (Revision 42)
       (see `third_party/colabfold-metal/LICENSE`).
-    - Components: Native Apple Silicon Metal AF3/Boltz-2 (`cf-af3`), AF2 (`cf-af2`), and Amber99SB GPU relaxer (`af2/relax.metal`, `cpp/relax/` -> `vprot-relax`).
+    - Components: Native Apple Silicon Metal AF3/Boltz-2 (`cf-af3`), AF2 (`cf-af2`), ESMFold2 (`cf-ef2`), and Amber99SB GPU relaxer (`af2/relax.metal`, `cpp/relax/` -> `vprot-relax`).
 
 12. Optional AlphaFold 3 Model Parameters (never bundled; only if user invokes `cf-af3 --model=af3`)
     - Source: Google DeepMind AlphaFold 3
     - License: AlphaFold 3 Model Parameters Terms of Use (academic non-commercial use only;
       https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md;
       requires explicit `--accept-model-terms=alphafold3` in `colabfold-cuda`/`colabfold-metal`).
+
+13. ESM-C, ESMFold2, and ESMFold2 Binder Design (`vprot-esmc`, `vprot-esmfold2`, `vprot-ef2inv`)
+    - Upstream: EvolutionaryScale / Biohub (`https://github.com/evolutionaryscale/esm`, `https://github.com/Biohub/esm`)
+    - Code License: MIT License (`esm`), Apache License 2.0 (`transformers` fork).
+    - Weight Licenses:
+      - ESM-C 300M / 600M & ESMFold2-Fast (`vprot-esmc`, `vprot-esmfold2`): EvolutionaryScale Cambrian Open License Agreement (https://www.evolutionaryscale.ai/policies/cambrian-open-license-agreement).
+      - ESMC-6B & ESMFold2-Experimental checkpoints (`vprot-ef2inv`, `cf-ef2 --model=ef2*`): Biohub ESM Model Terms & Acceptable Use Policy (https://biohub.org/acceptable-use-policy/).
+
+14. ProGen2 (`vprot-progen2`)
+    - Upstream: Salesforce Research (`https://github.com/salesforce/progen`)
+    - License: BSD 3-Clause License (code and weights; https://github.com/salesforce/progen/blob/main/progen2/LICENSE.txt).
+
+15. ESM-IF1 (`vprot-esm-if1`)
+    - Upstream: Meta FAIR (`https://github.com/facebookresearch/esm`)
+    - License: MIT License (code and `esm_if1_gvp4_t16_142M_UR50` weights; https://github.com/facebookresearch/esm/blob/main/LICENSE).
+
+16. Caliby (`vprot-caliby`)
+    - Upstream: ProteinDesignLab (`https://github.com/ProteinDesignLab/caliby`)
+    - License: MIT License (code and weights; https://github.com/ProteinDesignLab/caliby/blob/main/LICENSE).
+
+17. RFdiffusion v1 & RFdiffusion3 (`vprot-rfdiff1`, `vprot-rfd3`) & AF2 Initial Guess (`vprot-af2ig`)
+    - Upstream: RosettaCommons / IPD (`https://github.com/RosettaCommons/RFdiffusion`, `https://github.com/RosettaCommons/foundry`, `https://github.com/nrbennet/dl_binder_design`)
+    - Licenses:
+      - RFdiffusion v1 & RFdiffusion3 (`Base_ckpt.pt`, `Complex_base_ckpt.pt`, `rfd3_foundry_*.ckpt`): BSD 3-Clause License (explicitly covers both source code and model weights).
+      - `dl_binder_design` (`af2_initial_guess` algorithm): MIT License; AlphaFold 2 weights under CC BY 4.0.
+
+18. Additional `colabfold-cuda` (`cf-af3`) Folding Models
+    - Chai-1 (`vprot-chai1`): Apache License 2.0 (`https://github.com/chaidiscovery/chai-lab/blob/main/LICENSE`).
+    - Protenix-2 (`vprot-protenix2`): Apache License 2.0 (`https://github.com/bytedance/Protenix/blob/main/LICENSE`).
+    - OpenFold3 / OpenBind-0 (`vprot-openfold3`, `vprot-openbind0`): Apache License 2.0 (`https://github.com/aqlaboratory/openfold-3/blob/main/LICENSE`).
+    - RoseTTAFold3 (`vprot-rf3`): BSD 3-Clause License (`https://github.com/RosettaCommons/foundry/blob/main/LICENSE.md`).
+    - OpenDDE / OpenDDE-v2 (`vprot-opendde`, `vprot-opendde2`): OpenDDE / Aureka OpenDDE-v2 Community License (running OpenDDE-v2 as a hosted service for third parties requires prior notice to Aureka).
+    - IntelliFold-2 (`vprot-intellifold2`), Mol-1 (`vprot-mol1`), Helico (`vprot-helico`): Apache License 2.0.
+
+19. PXDesign (`vprot-pxdesign`)
+    - Upstream: ByteDance (`https://github.com/bytedance/PXDesign`)
+    - License: Apache License 2.0 (code and `pxdesign_v0.1.0.pt` weights; https://github.com/bytedance/PXDesign/blob/main/LICENSE).
+
+20. Genie 3 (`vprot-genie3`)
+    - Upstream: AlQuraishi Lab (`https://github.com/aqlaboratory/genie3`)
+    - License: Apache License 2.0 (code and `yeqinglin/genie3` weights; https://github.com/aqlaboratory/genie3/blob/main/LICENSE).
+
+21. Proteina-Complexa (`vprot-complexa`)
+    - Upstream: NVIDIA BioNeMo (`https://github.com/NVIDIA-BioNeMo/Proteina-Complexa`)
+    - Code License: Apache License 2.0.
+    - Weight License: NVIDIA Open Model License Agreement (`complexa.ckpt`, `complexa_ae.ckpt`; https://huggingface.co/nvidia/NV-Proteina-Complexa-Protein-Target-160M-v1/blob/main/LICENSE).
+
+22. AtlasFold & AtlasLM-3B (`vprot-atlasfold`)
+    - Upstream: Seonghwan Seo (`https://github.com/SeonghwanSeo/atlasfold`)
+    - License: MIT License (code, `AtlasLM-3B`, `atlasfold-260703`, and `atlasfold-m-260725` weights; https://github.com/SeonghwanSeo/atlasfold/blob/main/LICENSE).
+
+23. Mosaic (`vprot-mosaic`)
+    - Upstream: Escalante Bio (`https://github.com/escalante-bio/mosaic`)
+    - Code License: MIT License (https://github.com/escalante-bio/mosaic/blob/main/LICENSE).
+    - Weight Licenses: Governed by the selected structure-prediction backend (Boltz-2 MIT, OpenFold3/Protenix-2 Apache-2.0, AlphaFold 2 CC BY 4.0, ESMFold2 Biohub Terms).

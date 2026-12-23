@@ -8,10 +8,27 @@ from pathlib import Path
 from typing import Any
 
 from vprot import __version__
+from vprot.design.boltzgen.refold_bridge import CF_AF3_DIALECTS, normalize_cf_af3_dialect
 from vprot.design.boltzgen.runner import find_colabfold_cuda_binary, run_cf_af3
 from vprot.hub import format_command, list_engines, load_job_config, normalize_engine_name, run as hub_run
-from vprot.design.rfantibody.runner import list_available_binaries, run_native_binary
-from vprot.runtime import detect_gpus
+from vprot.design.rfantibody.runner import find_native_binary, list_available_binaries, run_native_binary
+from vprot.runtime import detect_gpus, native_library_env
+from vprot.serve.workers import EF2_VARIANTS
+
+_WAVE1_NATIVE_BINARIES: tuple[str, ...] = (
+    "vprot-esmc",
+    "vprot-progen2",
+    "vprot-esm-if1",
+    "vprot-caliby",
+    "vprot-rfdiff1",
+    "vprot-pxdesign",
+    "vprot-atlasfold",
+    "vprot-genie3",
+    "vprot-rfd3",
+    "vprot-complexa",
+    "vprot-ef2inv",
+    "vprot-mosaic",
+)
 
 
 def _build_run_parser() -> argparse.ArgumentParser:
@@ -513,11 +530,189 @@ def _run_serve_cli(argv: list[str]) -> int:
     return 0
 
 
+def _run_colabfold_binary(name: str, args: list[str]) -> int:
+    import subprocess
+
+    bin_path = find_colabfold_cuda_binary(name)
+    if bin_path is None:
+        raise FileNotFoundError(
+            f"Native binary '{name}' not found. Build with `bash third_party/colabfold-cuda/build.sh`."
+        )
+    proc = subprocess.run([str(bin_path), *args], check=False, env=native_library_env())
+    return int(proc.returncode)
+
+
+def _extract_model_arg(argv: list[str], *, default: str, known_positional: set[str] | None = None) -> tuple[str | None, list[str]]:
+    """Extract `--model <val>` / `--model=<val>` (or optional leading positional model) from `argv`."""
+    rest: list[str] = []
+    model: str | None = None
+    i = 0
+    if argv and not argv[0].startswith("-") and known_positional and argv[0].strip().lower() in known_positional:
+        model = argv[0].strip().lower()
+        i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--model" and i + 1 < len(argv):
+            model = argv[i + 1].strip().lower()
+            i += 2
+            continue
+        if tok.startswith("--model="):
+            model = tok.split("=", 1)[1].strip().lower()
+            i += 1
+            continue
+        rest.append(tok)
+        i += 1
+    return (model if model is not None else default), rest
+
+
+def _run_fold_cli(argv: list[str]) -> int:
+    """Dispatch `vprot fold` to `cf-af3 --model=<dialect>`, `cf-ef2`, `cf-af2`, `vprot-af2ig`, or `vprot-rf2`."""
+    import subprocess
+
+    help_text = (
+        "usage: vprot fold [--model <model>] [native-model-args...]\n\n"
+        "Native CUDA structure prediction & initial-guess scoring dispatcher.\n\n"
+        "Supported --model values:\n"
+        "  cf-af3 dialects : vprot-boltz2 (default), vprot-af3, vprot-openfold3, vprot-chai1,\n"
+        "                    vprot-protenix2, vprot-rf3, vprot-openbind0, vprot-opendde,\n"
+        "                    vprot-opendde2, vprot-intellifold2, vprot-mol1, vprot-helico\n"
+        "                    (raw dialect names like boltz2, af3, chai1, rosettafold3 also accepted)\n"
+        "  cf-ef2 ESMFold2 : vprot-esmfold2, ef2-fast-600m, ef2-fast-300m, ef2-fast, ef2,\n"
+        "                    ef2.1-fast, ef2.1\n"
+        "  cf-af2 AF2      : vprot-af2, model_1_ptm..model_5_ptm, model_1_multimer_v3..model_5_multimer_v3\n"
+        "  AF2 InitialGuess: vprot-af2ig\n"
+        "  RF2 Antibody    : vprot-rf2\n"
+        "  AtlasFold       : vprot-atlasfold\n\n"
+        "Pass `--model <model> --help` to inspect all flags of the underlying native binary.\n"
+    )
+    has_explicit_model = any(
+        t == "--model" or t.startswith("--model=") for t in argv
+    )
+    if not argv or (not has_explicit_model and argv[0] in ("-h", "--help")):
+        print(help_text)
+        return 0
+
+    known_models: set[str] = {
+        "vprot-af3",
+        "vprot-boltz2",
+        "vprot-openfold3",
+        "vprot-chai1",
+        "vprot-protenix2",
+        "vprot-rf3",
+        "vprot-openbind0",
+        "vprot-opendde",
+        "vprot-opendde2",
+        "vprot-intellifold2",
+        "vprot-mol1",
+        "vprot-helico",
+        "vprot-esmfold2",
+        "esmfold2",
+        "vprot-af2",
+        "af2",
+        "vprot-af2ig",
+        "af2ig",
+        "vprot-rf2",
+        "rf2",
+        "vprot-atlasfold",
+        "atlasfold",
+        *CF_AF3_DIALECTS,
+        *EF2_VARIANTS,
+    }
+    model, rest = _extract_model_arg(argv, default="vprot-boltz2", known_positional=known_models)
+    assert model is not None
+
+    try:
+        if model in ("vprot-esmfold2", "esmfold2"):
+            return _run_colabfold_binary("cf-ef2", rest)
+        if model in EF2_VARIANTS:
+            return _run_colabfold_binary("cf-ef2", [f"--model={model}", *rest])
+        if model in ("vprot-af2", "af2"):
+            return _run_colabfold_binary("cf-af2", rest)
+        if (model.startswith("model_") and (model.endswith("_ptm") or model.endswith("_multimer_v3"))):
+            return _run_colabfold_binary("cf-af2", [f"--model={model}", *rest])
+        if model in ("vprot-af2ig", "af2ig"):
+            af2ig_args = list(rest)
+            if af2ig_args and af2ig_args[0] not in ("score", "serve", "-h", "--help"):
+                af2ig_args = ["score", *af2ig_args]
+            proc = subprocess.run(
+                [sys.executable, "-m", "vprot.design.af2ig", *af2ig_args],
+                check=False,
+                env=native_library_env(),
+            )
+            return int(proc.returncode)
+        if model in ("vprot-rf2", "rf2"):
+            return run_native_binary("vprot-rf2", rest)
+        if model in ("vprot-atlasfold", "atlasfold"):
+            return run_native_binary("vprot-atlasfold", rest)
+
+        dialect = normalize_cf_af3_dialect(model)
+        return run_cf_af3([f"--model={dialect}", *rest])
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run_embed_cli(argv: list[str]) -> int:
+    """Dispatch `vprot embed` to native CUDA pLM binaries (`vprot-esmc` or `vprot-progen2`)."""
+    help_text = (
+        "usage: vprot embed [--model vprot-esmc|vprot-progen2] [native-plm-args...]\n\n"
+        "Native CUDA protein language model embedding, scoring, and generation dispatcher.\n\n"
+        "Supported --model values:\n"
+        "  vprot-esmc    (default) Native CUDA ESM-C 300M/600M/6B (`vprot-esmc`)\n"
+        "  vprot-progen2           Native CUDA ProGen2 causal pLM (`vprot-progen2`)\n\n"
+        "Pass `--model <model> --help` to inspect all flags of the underlying native binary.\n"
+    )
+    has_explicit_model = any(
+        t == "--model" or t.startswith("--model=") for t in argv
+    )
+    if not argv or (not has_explicit_model and argv[0] in ("-h", "--help")):
+        print(help_text)
+        return 0
+
+    plm_map = {
+        "vprot-esmc": "vprot-esmc",
+        "esmc": "vprot-esmc",
+        "vprot-progen2": "vprot-progen2",
+        "progen2": "vprot-progen2",
+    }
+    model, rest = _extract_model_arg(argv, default="vprot-esmc", known_positional=set(plm_map.keys()))
+    assert model is not None
+    binary = plm_map.get(model)
+    if binary is None:
+        print(
+            f"Error: Unsupported embed model {model!r}. Expected one of: vprot-esmc, vprot-progen2.",
+            file=sys.stderr,
+        )
+        return 1
+    plm_args = list(rest)
+    if plm_args and plm_args[0] not in (
+        "embed",
+        "score",
+        "generate",
+        "serve",
+        "--serve",
+        "verify",
+        "bench",
+        "-h",
+        "--help",
+    ):
+        plm_args = ["embed", *plm_args]
+    try:
+        return run_native_binary(binary, plm_args)
+    except (FileNotFoundError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     # Unified hub commands
     if raw and raw[0] == "serve":
         return _run_serve_cli(raw[1:])
+    if raw and raw[0] == "fold":
+        return _run_fold_cli(raw[1:])
+    if raw and raw[0] == "embed":
+        return _run_embed_cli(raw[1:])
     if raw and raw[0] == "run":
         return _run_hub_cli(raw[1:])
     if raw and raw[0] == "engines":
@@ -536,6 +731,18 @@ def main(argv: list[str] | None = None) -> int:
         return run_native_binary("vprot-mpnn", raw[1:])
     if raw and raw[0] == "boltzif":
         return run_native_binary("vprot-boltzif", raw[1:])
+    if raw and raw[0] == "pxdesign":
+        return run_native_binary("vprot-pxdesign", raw[1:])
+    if raw and raw[0] == "genie3":
+        return run_native_binary("vprot-genie3", raw[1:])
+    if raw and raw[0] == "rfd3":
+        return run_native_binary("vprot-rfd3", raw[1:])
+    if raw and raw[0] == "complexa":
+        return run_native_binary("vprot-complexa", raw[1:])
+    if raw and raw[0] == "ef2inv":
+        return run_native_binary("vprot-ef2inv", raw[1:])
+    if raw and raw[0] == "mosaic":
+        return run_native_binary("vprot-mosaic", raw[1:])
     if raw and raw[0] == "boltzgen":
         if len(raw) >= 2 and raw[1] == "ifold":
             return run_native_binary("vprot-boltzif", raw[2:])
@@ -576,6 +783,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("info", help="Print detected GPUs and available native CUDA binaries")
     p_serve = sub.add_parser("serve", help="Start resident multi-model GPU serving daemon (REST + SSE)")
     p_serve.add_argument("extra", nargs=argparse.REMAINDER)
+    p_fold = sub.add_parser("fold", help="Run native CUDA structure prediction (cf-af3 dialects, cf-ef2, cf-af2, vprot-af2ig, vprot-rf2)")
+    p_fold.add_argument("extra", nargs=argparse.REMAINDER)
+    p_embed = sub.add_parser("embed", help="Run native CUDA pLM embeddings, scoring, or generation (vprot-esmc, vprot-progen2)")
+    p_embed.add_argument("extra", nargs=argparse.REMAINDER)
     p_run = sub.add_parser("run", help="Unified design entrypoint (--engine vprot-rfantibody|vprot-boltzgen|vprot-bindcraft2|vprot-germinal|vprot-germinal-multi or --config)")
     p_run.add_argument("extra", nargs=argparse.REMAINDER)
     p_eng = sub.add_parser("engines", help="List registered design engines and readiness")
@@ -603,6 +814,24 @@ def main(argv: list[str] | None = None) -> int:
     p_boltzif = sub.add_parser("boltzif", help="Run native CUDA BoltzIF all-atom inverse folding (vprot-boltzif)")
     p_boltzif.add_argument("extra", nargs=argparse.REMAINDER)
 
+    p_pxdesign = sub.add_parser("pxdesign", help="Run native CUDA PXDesign zero-trunk binder diffusion (vprot-pxdesign)")
+    p_pxdesign.add_argument("extra", nargs=argparse.REMAINDER)
+
+    p_genie3 = sub.add_parser("genie3", help="Run native CUDA Genie 3 SE(3) IPA branched-polymer diffusion (vprot-genie3)")
+    p_genie3.add_argument("extra", nargs=argparse.REMAINDER)
+
+    p_rfd3 = sub.add_parser("rfd3", help="Run native CUDA RFdiffusion3 all-atom EDM diffusion (vprot-rfd3)")
+    p_rfd3.add_argument("extra", nargs=argparse.REMAINDER)
+
+    p_complexa = sub.add_parser("complexa", help="Run native CUDA Proteina-Complexa flow-matching binder design (vprot-complexa)")
+    p_complexa.add_argument("extra", nargs=argparse.REMAINDER)
+
+    p_ef2inv = sub.add_parser("ef2inv", help="Run native CUDA ESMFold2 differentiable binder hallucination (vprot-ef2inv)")
+    p_ef2inv.add_argument("extra", nargs=argparse.REMAINDER)
+
+    p_mosaic = sub.add_parser("mosaic", help="Run native CUDA Mosaic differentiable multi-backend binder design (vprot-mosaic)")
+    p_mosaic.add_argument("extra", nargs=argparse.REMAINDER)
+
     p_bgen = sub.add_parser("boltzgen", help="Run native CUDA BoltzGen-1, BoltzIF, and Boltz-2 refolding")
     bgen_sub = p_bgen.add_subparsers(dest="bgen_cmd")
     for sub_name, desc in (
@@ -620,24 +849,29 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "info" or args.cmd is None:
         gpus = detect_gpus()
-        print(f"vProt {__version__} (cuDesign native CUDA engine)")
+        print(f"vProt {__version__} (cuDesign native GPU engine)")
         if gpus:
             for idx, g in enumerate(gpus):
+                cap = g.compute_cap
+                if cap and cap[0].isdigit():
+                    arch_label = f"sm_{cap.replace('.', '')}"
+                else:
+                    arch_label = cap or "gpu"
                 print(
-                    f"  GPU {idx}: {g.name} (sm_{g.compute_cap.replace('.', '')}, "
+                    f"  GPU {idx}: {g.name} ({arch_label}, "
                     f"{g.memory_mib} MiB, driver {g.driver_version})"
                 )
         else:
             print("  GPUs: none detected (CPU host)")
         bins = list_available_binaries()
         found = [k for k, v in bins.items() if v is not None]
-        cf_af3 = find_colabfold_cuda_binary("cf-af3")
-        if cf_af3 is not None:
-            found.append("cf-af3")
-        cf_af2 = find_colabfold_cuda_binary("cf-af2")
-        if cf_af2 is not None:
-            found.append("cf-af2")
-        print(f"  Native CUDA binaries: {', '.join(found) if found else 'none built yet'}")
+        for w1_bin in _WAVE1_NATIVE_BINARIES:
+            if w1_bin not in found and find_native_binary(w1_bin) is not None:
+                found.append(w1_bin)
+        for cf_name in ("cf-af3", "cf-af2", "cf-ef2"):
+            if find_colabfold_cuda_binary(cf_name) is not None:
+                found.append(cf_name)
+        print(f"  Native binaries: {', '.join(found) if found else 'none built yet'}")
         eng_summary = ", ".join(
             f"{name} ({'ready' if info.get('ready') else 'not built'})"
             for name, info in list_engines().items()
@@ -650,6 +884,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "boltzif":
         return run_native_binary("vprot-boltzif", list(args.extra))
+
+    if args.cmd == "pxdesign":
+        return run_native_binary("vprot-pxdesign", list(args.extra))
+
+    if args.cmd == "genie3":
+        return run_native_binary("vprot-genie3", list(args.extra))
+
+    if args.cmd == "rfd3":
+        return run_native_binary("vprot-rfd3", list(args.extra))
+
+    if args.cmd == "complexa":
+        return run_native_binary("vprot-complexa", list(args.extra))
+
+    if args.cmd == "ef2inv":
+        return run_native_binary("vprot-ef2inv", list(args.extra))
+
+    if args.cmd == "mosaic":
+        return run_native_binary("vprot-mosaic", list(args.extra))
 
     if args.cmd == "boltzgen":
         if args.bgen_cmd == "design":

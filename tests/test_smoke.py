@@ -435,3 +435,66 @@ def test_boltzgen_pipeline_chain_mapping_and_cli_help(capsys, tmp_path: Path, mo
     assert "--exact" in captured_cmd
     assert "--fast" not in captured_cmd
     assert seen_exact_fp32[-1] is True
+
+
+def test_no_hardcoded_local_or_cluster_paths() -> None:
+    """Prevent agent-copied local home dirs, cluster scratch paths, or Slurm node names from leaking into tracked files."""
+    import re
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    # Assemble tokens dynamically so this test file does not match itself.
+    forbidden = re.compile(
+        "|".join(
+            [
+                "/" + "Users" + "/[A-Za-z0-9._-]+/",
+                "/" + "vast" + "/[A-Za-z0-9._-]+/",
+                "/" + "ihome" + "/",
+                r"\b" + "gpu" + r"-n[0-9]+\b",
+                r"\b" + "mems" + r"-n0\b",
+                r"\b" + "crc" + r"\.pitt\.edu\b",
+                r"\bIMMDSLBMBP",
+            ]
+        )
+    )
+
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "ls-files"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        rel_paths = [p for p in out.splitlines() if p]
+    except Exception:
+        rel_paths = [
+            str(p.relative_to(repo_root))
+            for top in ("vprot", "csrc", "docs", "tests", "benchmarks")
+            if (repo_root / top).is_dir()
+            for p in (repo_root / top).rglob("*")
+            if p.is_file()
+        ]
+
+    hits: list[str] = []
+    text_exts = {".py", ".md", ".sh", ".yml", ".yaml", ".toml", ".txt", ".cuh", ".cu", ".hpp", ".cpp", ".mm", ".metal", ".h", ".json"}
+    for rel in rel_paths:
+        if rel.startswith("third_party/"):
+            continue
+        p = repo_root / rel
+        if not p.is_file():
+            continue
+        if p.suffix.lower() not in text_exts and p.name not in ("CMakeLists.txt", "NOTICE", "LICENSE"):
+            continue
+        try:
+            content = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for lineno, line in enumerate(content.splitlines(), start=1):
+            m = forbidden.search(line)
+            if m:
+                hits.append(f"{rel}:{lineno}: matched {m.group(0)!r}")
+                if len(hits) >= 10:
+                    break
+        if len(hits) >= 10:
+            break
+
+    assert not hits, "Hardcoded local/cluster paths or hostnames found in tracked files:\n" + "\n".join(hits)

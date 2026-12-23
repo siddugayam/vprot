@@ -11,7 +11,7 @@ cd vprot
 pip install -e ".[cuda12]"    # or ".[cuda13]" on CUDA 13 / DGX Spark
 
 # 2. Fetch SHA-256-verified prebuilt native binaries for ALL engines (or compile locally if unavailable)
-vprot fetch --all             # or: bash scripts/build_ext.sh --all
+vprot fetch --all             # or: bash vprot/_build/build_ext.sh --all
 
 # 3. Download & pack model weights for any engine (or --engine all)
 vprot weights status
@@ -35,7 +35,7 @@ For `vprot-bindcraft2` / `vprot-germinal` differentiable AF2 extensions (`_core`
 
 ```bash
 pip install -e third_party/BindCraft2 -e ".[cuda12,dev]"
-bash scripts/build_ext.sh --from-source --with-cf-af2
+bash vprot/_build/build_ext.sh --from-source --with-cf-af2
 ```
 
 ## Apple Silicon (macOS Metal)
@@ -49,7 +49,7 @@ cd vprot
 pip install -e ".[dev]" "jax>=0.11,<0.12"
 
 # Build all native Metal binaries + BindCraft2/Germinal _core + colabfold-metal (cf-af2 / cf-af3)
-bash scripts/build_ext.sh --all
+bash vprot/_build/build_ext.sh --all
 
 # Download & pack weights (reuses the exact same .cudw format as CUDA)
 vprot weights setup --engine all

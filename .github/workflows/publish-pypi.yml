@@ -1,0 +1,82 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and build sdist/wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build & CPU test tools
+        run: |
+          python -m pip install --upgrade pip "setuptools>=68" wheel build twine
+          python -m pip install -e ".[dev]"
+
+      - name: Run CPU pytest suite
+        run: |
+          pytest -v tests/test_smoke.py tests/test_hub.py tests/test_weights.py \
+            tests/test_models.py tests/test_serve.py tests/test_cf_models_wiring.py \
+            tests/test_vbio_arm.py
+
+      - name: Build sdist and wheel
+        run: python -m build --no-isolation --outdir dist .
+
+      - name: Verify distributions with twine and inspect wheel contents
+        run: |
+          twine check dist/*
+          python - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/vbio_prot-*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+              ep_files = [n for n in names if n.endswith("entry_points.txt")]
+              assert ep_files, f"entry_points.txt missing from wheel: {sorted(names)}"
+              ep_text = zf.read(ep_files[0]).decode("utf-8")
+              assert "[vbio.arms]" in ep_text and "vprot = vprot.vbio_arm:get_arm" in ep_text, ep_text
+          assert "vprot/vbio_arm.py" in names, sorted(names)
+          assert any("LICENSE" in n for n in names), sorted(names)
+          assert any("NOTICE" in n for n in names), sorted(names)
+          print("Verified wheel:", wheels[0])
+          PY
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+  publish:
+    name: Publish vbio-prot to PyPI (OIDC)
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/vbio-prot
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
