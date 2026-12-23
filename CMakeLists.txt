@@ -1,7 +1,14 @@
 cmake_minimum_required(VERSION 3.24)
 
+option(VPROT_ENABLE_ROCM "Build native AMD ROCm / HIP backend" OFF)
+
 if(APPLE)
   project(vprot LANGUAGES CXX OBJCXX)
+elseif(VPROT_ENABLE_ROCM)
+  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+    set(CMAKE_HIP_ARCHITECTURES "gfx908;gfx90a;gfx942;gfx1100" CACHE STRING "AMD GPU offload targets")
+  endif()
+  project(vprot LANGUAGES CXX HIP)
 else()
   project(vprot LANGUAGES CXX CUDA)
 endif()
@@ -308,6 +315,151 @@ if(APPLE)
   endif()
 
   message(STATUS "vProt configured for Apple Silicon Metal backend (arm64)")
+  return()
+endif()
+
+if(VPROT_ENABLE_ROCM)
+  set(CMAKE_HIP_STANDARD 17)
+  set(CMAKE_HIP_STANDARD_REQUIRED ON)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES "gfx908;gfx90a;gfx942;gfx1100")
+  endif()
+
+  if(DEFINED ENV{ROCM_PATH} AND EXISTS "$ENV{ROCM_PATH}")
+    set(VPROT_ROCM_ROOT "$ENV{ROCM_PATH}")
+  elseif(EXISTS "/opt/rocm")
+    set(VPROT_ROCM_ROOT "/opt/rocm")
+  else()
+    set(VPROT_ROCM_ROOT "")
+  endif()
+  if(VPROT_ROCM_ROOT)
+    list(APPEND CMAKE_PREFIX_PATH "${VPROT_ROCM_ROOT}")
+    list(APPEND CMAKE_BUILD_RPATH "${VPROT_ROCM_ROOT}/lib")
+    get_filename_component(_VPROT_ROCM_PARENT "${VPROT_ROCM_ROOT}" DIRECTORY)
+    if(EXISTS "${_VPROT_ROCM_PARENT}/lib")
+      list(APPEND CMAKE_BUILD_RPATH "${_VPROT_ROCM_PARENT}/lib")
+    endif()
+    list(REMOVE_DUPLICATES CMAKE_BUILD_RPATH)
+  endif()
+
+  find_package(hip REQUIRED)
+  find_package(rocblas REQUIRED)
+  find_package(hipblaslt QUIET)
+  find_package(Threads REQUIRED)
+
+  function(vprot_rocm_mark_hip)
+    foreach(_src IN LISTS ARGN)
+      set_source_files_properties("${_src}" PROPERTIES LANGUAGE HIP)
+    endforeach()
+  endfunction()
+
+  add_library(vprot_rocm_common INTERFACE)
+  target_include_directories(vprot_rocm_common INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/common"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/common"
+  )
+  target_link_libraries(vprot_rocm_common INTERFACE
+    hip::host
+    roc::rocblas
+    Threads::Threads
+    ${CMAKE_DL_LIBS}
+  )
+  if(hipblaslt_FOUND)
+    target_link_libraries(vprot_rocm_common INTERFACE roc::hipblaslt)
+    target_compile_definitions(vprot_rocm_common INTERFACE VPROT_ROCM_HAS_HIPBLASLT=1)
+  endif()
+  target_compile_definitions(vprot_rocm_common INTERFACE
+    VPROT_ROCM_BACKEND=1
+    __HIP_PLATFORM_AMD__=1
+  )
+  target_compile_options(vprot_rocm_common INTERFACE
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-value -Wno-cuda-compat>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+  )
+
+  # Alias vprot_common -> vprot_rocm_common for shared engine targets
+  add_library(vprot_common ALIAS vprot_rocm_common)
+
+  vprot_rocm_mark_hip(csrc/rocm/common/test_vmm_main.hip)
+  add_executable(vprot-test-vmm
+    csrc/rocm/common/test_vmm_main.hip
+  )
+  target_link_libraries(vprot-test-vmm PRIVATE vprot_rocm_common)
+
+  if(VPROT_BUILD_MPNN)
+    vprot_rocm_mark_hip(
+      csrc/cuda/mpnn/mpnn.cu
+      csrc/cuda/mpnn/main.cu
+    )
+    add_library(vprot_mpnn STATIC
+      csrc/cuda/mpnn/mpnn.cu
+    )
+    target_include_directories(vprot_mpnn PUBLIC
+      "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cuda/mpnn"
+    )
+    target_link_libraries(vprot_mpnn PUBLIC vprot_rocm_common)
+
+    add_executable(vprot-mpnn
+      csrc/cuda/mpnn/main.cu
+    )
+    target_link_libraries(vprot-mpnn PRIVATE vprot_mpnn)
+  endif()
+
+  if(VPROT_BUILD_RFANTIBODY AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/rfantibody/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/rfantibody)
+  endif()
+
+  if(VPROT_BUILD_BOLTZGEN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/boltzgen/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/boltzgen)
+  endif()
+
+  if(VPROT_BUILD_RELAX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/relax/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/relax)
+  endif()
+
+  if(VPROT_BUILD_PLM AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/plm/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/plm)
+  endif()
+
+  if(VPROT_BUILD_INVFOLD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/invfold/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/invfold)
+  endif()
+
+  if(VPROT_BUILD_RFDIFF1 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/rfdiff1/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/rfdiff1)
+  endif()
+
+  if(VPROT_BUILD_PXDESIGN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/pxdesign/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/pxdesign)
+  endif()
+
+  if(VPROT_BUILD_GENIE3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/genie3/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/genie3)
+  endif()
+
+  if(VPROT_BUILD_ATLASFOLD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/atlasfold/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/atlasfold)
+  endif()
+
+  if(VPROT_BUILD_COMPLEXA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/complexa/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/complexa)
+  endif()
+
+  if(VPROT_BUILD_RFD3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/rfd3/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/rfd3)
+  endif()
+
+  if(VPROT_BUILD_EF2INV AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/ef2inv/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/ef2inv)
+  endif()
+
+  if(VPROT_BUILD_MOSAIC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/mosaic/CMakeLists.txt")
+    add_subdirectory(csrc/rocm/mosaic)
+  endif()
+
+  message(STATUS "vProt configured for AMD ROCm / HIP architectures: ${CMAKE_HIP_ARCHITECTURES}")
   return()
 endif()
 
