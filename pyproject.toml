@@ -75,6 +75,9 @@ vprot = "vprot.cli:main"
 cudesign = "vprot.cli:main"
 bc2-cuda = "vprot.design.bindcraft2.cli:main"
 
+[project.entry-points."vbio.arms"]
+vprot = "vprot.vbio_arm:get_arm"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["vprot*"]
