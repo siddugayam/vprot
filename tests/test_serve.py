@@ -123,8 +123,8 @@ class MockWorker:
         }
 
 
-def test_version_is_v02() -> None:
-    assert __version__.startswith("0.2.")
+def test_version_is_v03() -> None:
+    assert __version__.startswith("0.3.")
 
 
 def test_length_bucket_assignment_and_pdb_estimation() -> None:

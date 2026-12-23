@@ -1,7 +1,7 @@
 """vProt: High-throughput, memory-efficient GPU inference, serving, and design engine for protein foundation models."""
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from vprot.client import VProtClient, VProtClientError
 from vprot.hub import (
