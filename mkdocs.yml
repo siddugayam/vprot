@@ -1,6 +1,6 @@
 site_name: vProt
 site_description: High-throughput, memory-efficient native CUDA and Apple Silicon Metal inference and design engine for protein foundation models.
-site_url: https://vbio-project.github.io/vprot/
+site_url: https://vprot.vbio.dev/
 repo_url: https://github.com/vbio-project/vprot
 repo_name: vbio-project/vprot
 edit_uri: edit/main/docs/
