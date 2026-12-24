@@ -60,6 +60,7 @@ jobs:
           JAX_PLATFORMS: cpu
         run: |
           pytest -v tests/test_smoke.py tests/test_hub.py tests/test_germinal.py tests/test_weights.py tests/test_serve.py \
+            tests/test_common_headers.py \
             tests/bindcraft2/test_prebuilt_fetch.py \
             tests/bindcraft2/test_weight_mapping.py \
             tests/bindcraft2/test_benchmark_metadata.py

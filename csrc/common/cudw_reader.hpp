@@ -2,11 +2,24 @@
 
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace vprot {
+
+inline uint64_t cudw_dtype_elem_bytes(uint32_t dtype) {
+    switch (dtype) {
+        case 0: return 4;  // f32
+        case 1: return 2;  // bf16
+        case 2: return 2;  // f16
+        case 3: return 4;  // i32
+        case 4: return 8;  // i64
+        default:
+            throw std::runtime_error("Unsupported tensor dtype code in CUDW pack: " + std::to_string(dtype));
+    }
+}
 
 // Backend-agnostic CUDW v1 binary weight pack reader.
 // File format ("CUDW" v1):
@@ -26,7 +39,19 @@ struct CudwTensorMeta {
 
     int64_t numel() const {
         int64_t n = 1;
-        for (auto s : shape) n *= s;
+        for (auto s : shape) {
+            if (s < 0) {
+                throw std::runtime_error("Negative tensor dimension in CUDW pack");
+            }
+            if (s == 0) {
+                n = 0;
+                continue;
+            }
+            if (n > 0 && n > std::numeric_limits<int64_t>::max() / s) {
+                throw std::runtime_error("Tensor element count overflow in CUDW pack");
+            }
+            n *= s;
+        }
         return n;
     }
 };
@@ -86,6 +111,14 @@ inline CudwManifest parse_cudw_stream(std::ifstream& f, const std::string& path)
         f.read(reinterpret_cast<char*>(&entry.nbytes), 8);
         if (!f || entry.offset > file_size || entry.nbytes > file_size - entry.offset) {
             throw std::runtime_error("Tensor offset/size out of bounds in: " + path);
+        }
+        uint64_t elem_bytes = cudw_dtype_elem_bytes(entry.dtype);
+        uint64_t numel_u = static_cast<uint64_t>(entry.numel());
+        if (elem_bytes > 0 && numel_u > std::numeric_limits<uint64_t>::max() / elem_bytes) {
+            throw std::runtime_error("Tensor byte count overflow in: " + path);
+        }
+        if (entry.nbytes < numel_u * elem_bytes) {
+            throw std::runtime_error("Tensor payload smaller than shape*dtype in: " + path);
         }
         uint64_t end = entry.offset + entry.nbytes;
         if (end > max_end) max_end = end;

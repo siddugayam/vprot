@@ -227,6 +227,23 @@ private:
         return v;
     }
 
+    uint16_t parse_hex4() {
+        if (pos_ + 4 > s_.size()) throw std::runtime_error("Invalid \\u escape");
+        uint16_t code = 0;
+        for (int k = 0; k < 4; ++k) {
+            unsigned char hc = static_cast<unsigned char>(s_[pos_ + k]);
+            if (!std::isxdigit(hc)) {
+                throw std::runtime_error("Non-hex character in \\u escape");
+            }
+            code = static_cast<uint16_t>(code << 4);
+            if (hc >= '0' && hc <= '9') code = static_cast<uint16_t>(code | (hc - '0'));
+            else if (hc >= 'a' && hc <= 'f') code = static_cast<uint16_t>(code | (hc - 'a' + 10));
+            else code = static_cast<uint16_t>(code | (hc - 'A' + 10));
+        }
+        pos_ += 4;
+        return code;
+    }
+
     JsonValue parse_string() {
         if (s_[pos_] != '"') throw std::runtime_error("Expected '\"'");
         ++pos_;
@@ -256,31 +273,37 @@ private:
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
                     case 'u': {
-                        if (pos_ + 4 > s_.size()) throw std::runtime_error("Invalid \\u escape");
-                        unsigned code = 0;
-                        for (int k = 0; k < 4; ++k) {
-                            unsigned char hc = static_cast<unsigned char>(s_[pos_ + k]);
-                            if (!std::isxdigit(hc)) {
-                                throw std::runtime_error("Non-hex character in \\u escape");
-                            }
-                            code <<= 4;
-                            if (hc >= '0' && hc <= '9') code |= (hc - '0');
-                            else if (hc >= 'a' && hc <= 'f') code |= (hc - 'a' + 10);
-                            else code |= (hc - 'A' + 10);
-                        }
-                        pos_ += 4;
-                        if (code == 0) {
+                        uint32_t cp = parse_hex4();
+                        if (cp == 0) {
                             throw std::runtime_error("NUL byte (\\u0000) not permitted in JSON string");
                         }
-                        if (code < 0x80) {
-                            out.push_back(static_cast<char>(code));
-                        } else if (code < 0x800) {
-                            out.push_back(static_cast<char>(0xC0 | (code >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            if (pos_ + 2 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u') {
+                                throw std::runtime_error("Unpaired high surrogate in JSON string");
+                            }
+                            pos_ += 2;
+                            uint32_t low = parse_hex4();
+                            if (low < 0xDC00u || low > 0xDFFFu) {
+                                throw std::runtime_error("Invalid low surrogate in JSON string");
+                            }
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            throw std::runtime_error("Unpaired low surrogate in JSON string");
+                        }
+                        if (cp < 0x80u) {
+                            out.push_back(static_cast<char>(cp));
+                        } else if (cp < 0x800u) {
+                            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        } else if (cp < 0x10000u) {
+                            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
                         } else {
-                            out.push_back(static_cast<char>(0xE0 | (code >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
                         }
                         break;
                     }

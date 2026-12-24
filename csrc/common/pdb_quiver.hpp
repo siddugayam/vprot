@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -68,6 +69,10 @@ struct BackbonePose {
 };
 
 // Parse PDB lines matching RFantibody's Pose.from_pdblines() + REMARK PDBinfo-LABEL
+inline std::string strip_trailing_cr(const std::string& s) {
+    return (!s.empty() && s.back() == '\r') ? s.substr(0, s.size() - 1) : s;
+}
+
 inline BackbonePose parse_hlt_pdblines(const std::vector<std::string>& lines,
                                        const std::string& tag = "") {
     BackbonePose pose;
@@ -88,16 +93,17 @@ inline BackbonePose parse_hlt_pdblines(const std::vector<std::string>& lines,
         }
     };
     std::map<ResKey, int> lookup;
-    for (const auto& line : lines) {
+    for (const auto& raw_line : lines) {
+        std::string line = strip_trailing_cr(raw_line);
         if (line.compare(0, 6, "ENDMDL") == 0) break;
         if (line.size() < 54) continue;
         if (line.compare(0, 4, "ATOM") != 0) continue;
         char alt = line[16];
         if (alt != ' ' && alt != 'A' && alt != '1') continue;
         std::string aname = line.substr(12, 4);
-        size_t first_ns = aname.find_first_not_of(' ');
+        size_t first_ns = aname.find_first_not_of(" \t");
         if (first_ns == std::string::npos) continue;
-        aname = aname.substr(first_ns, aname.find_last_not_of(' ') - first_ns + 1);
+        aname = aname.substr(first_ns, aname.find_last_not_of(" \t") - first_ns + 1);
         if (aname != "N" && aname != "CA" && aname != "C" && aname != "O") continue;
 
         char ch = line[21];
@@ -123,7 +129,8 @@ inline BackbonePose parse_hlt_pdblines(const std::vector<std::string>& lines,
     }
 
     // Second pass: fill N, CA, C, O and parse REMARK PDBinfo-LABEL
-    for (const auto& line : lines) {
+    for (const auto& raw_line : lines) {
+        std::string line = strip_trailing_cr(raw_line);
         if (line.compare(0, 6, "ENDMDL") == 0) break;
         if (line.rfind("REMARK PDBinfo-LABEL:", 0) == 0) {
             std::istringstream iss(line.substr(21));
@@ -141,9 +148,9 @@ inline BackbonePose parse_hlt_pdblines(const std::vector<std::string>& lines,
         char alt = line[16];
         if (alt != ' ' && alt != 'A' && alt != '1') continue;
         std::string aname = line.substr(12, 4);
-        size_t first_ns = aname.find_first_not_of(' ');
+        size_t first_ns = aname.find_first_not_of(" \t");
         if (first_ns == std::string::npos) continue;
-        aname = aname.substr(first_ns, aname.find_last_not_of(' ') - first_ns + 1);
+        aname = aname.substr(first_ns, aname.find_last_not_of(" \t") - first_ns + 1);
         int aidx = -1;
         if (aname == "N") aidx = 0;
         else if (aname == "CA") aidx = 1;
@@ -196,11 +203,14 @@ inline std::vector<std::string> pose_to_pdblines(const BackbonePose& pose) {
         for (int a = 0; a < 4; ++a) {
             float x = pose.xyz[i][a][0], y = pose.xyz[i][a][1], z = pose.xyz[i][a][2];
             if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
+            int serial = ((ctr - 1) % 99999) + 1;
+            ++ctr;
+            int resseq = (i % 9999) + 1;
             std::snprintf(
                 buf, sizeof(buf),
                 "%-6s%5d %4s %3s %c%4d    %8.3f%8.3f%8.3f%6.2f%6.2f\n",
-                "ATOM", ctr++, kAtomNames[a], aa3.c_str(), pose.chain[i],
-                i + 1, x, y, z,
+                "ATOM", serial, kAtomNames[a], aa3.c_str(), pose.chain[i],
+                resseq, x, y, z,
                 1.00f, 0.00f);
             out.emplace_back(buf);
         }
@@ -230,6 +240,7 @@ inline std::vector<QuiverRecord> read_quiver(const std::string& path) {
     std::vector<QuiverRecord> records;
     std::string line;
     while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.rfind("QV_TAG ", 0) == 0) {
             QuiverRecord rec;
             std::istringstream iss(line.substr(7));
