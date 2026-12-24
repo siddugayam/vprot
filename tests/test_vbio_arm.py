@@ -84,6 +84,7 @@ def test_vprot_arm_three_modes_dry_run(tmp_path: Path) -> None:
     info = arm.info()
     assert "version" in info
     assert isinstance(info["native_binaries"], list)
+    assert isinstance(info["native_extensions"], list)
 
     schemas = arm.engine_schemas()
     assert set(schemas.keys()) >= {
@@ -100,7 +101,73 @@ def test_vprot_arm_three_modes_dry_run(tmp_path: Path) -> None:
         "vprot-rf2",
         "vprot-af2",
         "vprot-boltz2",
+        "vprot-esmc",
+        "vprot-progen2",
+        "vprot-esm-if1",
+        "vprot-caliby",
+        "vprot-rfdiff1",
+        "vprot-af2ig",
+        "vprot-pxdesign",
+        "vprot-atlasfold",
+        "vprot-genie3",
+        "vprot-rfd3",
+        "vprot-complexa",
+        "vprot-ef2inv",
+        "vprot-mosaic",
+        "vprot-esmfold2",
     }
     for name, schema in schemas.items():
         assert schema["type"] == "object", name
         assert isinstance(schema["properties"], dict), name
+
+
+def test_vprot_arm_v03_aliases_af2ig_probe_and_upstream_specs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import vprot.vbio_arm as arm_mod
+
+    arm = get_arm()
+    engines = arm.list_engines(weights_dir=tmp_path)
+
+    # Every advertised alias in list_engines() must round-trip cleanly through normalize_engine()
+    for canonical, meta in engines.items():
+        assert arm.normalize_engine(canonical) == canonical
+        for alias in meta.get("aliases", []):
+            assert arm.normalize_engine(alias) == canonical
+
+    # Common short unprefixed v0.3 names must resolve just like "mpnn" -> "vprot-mpnn"
+    for short, expected in (
+        ("esmc", "vprot-esmc"),
+        ("progen2", "vprot-progen2"),
+        ("esm-if1", "vprot-esm-if1"),
+        ("caliby", "vprot-caliby"),
+        ("rfdiff1", "vprot-rfdiff1"),
+        ("af2ig", "vprot-af2ig"),
+        ("pxdesign", "vprot-pxdesign"),
+        ("atlasfold", "vprot-atlasfold"),
+        ("genie3", "vprot-genie3"),
+        ("rfd3", "vprot-rfd3"),
+        ("complexa", "vprot-complexa"),
+        ("ef2inv", "vprot-ef2inv"),
+        ("mosaic", "vprot-mosaic"),
+        ("esmfold2", "vprot-esmfold2"),
+        ("af3", "vprot-af3"),
+    ):
+        assert arm.normalize_engine(short) == expected
+
+    # vprot-af2ig runs via vprot.design.af2ig._core_af2ig (not cf-af2)
+    assert "vprot.design.af2ig._core_af2ig" in engines["vprot-af2ig"]["binaries"]
+    assert "cf-af2" not in engines["vprot-af2ig"]["binaries"]
+
+    monkeypatch.setattr(arm_mod, "_has_extension_module", lambda mod: mod == "vprot.design.af2ig._core_af2ig")
+    monkeypatch.setattr(arm_mod, "find_colabfold_cuda_binary", lambda _name: None)
+    af2ig_entry = arm.list_engines(weights_dir=tmp_path)["vprot-af2ig"]
+    assert af2ig_entry["binaries"] == {"vprot.design.af2ig._core_af2ig": True}
+    assert arm.info()["native_extensions"] == ["vprot.design.af2ig._core_af2ig"]
+
+    # Every surfaced engine should have a schema and upstream spec metadata
+    schemas = arm.engine_schemas()
+    specs = arm.upstream_specs()
+    assert set(engines.keys()) <= set(schemas.keys())
+    assert "vprot-af2ig" in specs
+    assert specs["vprot-af2ig"]["repo_url"] == "https://github.com/nrbennet/dl_binder_design"

@@ -25,7 +25,7 @@ from vprot.hub import (
     run as vprot_run,
 )
 from vprot.runtime import detect_gpus
-from vprot.serve.vram_manager import DEFAULT_MODEL_SPECS
+from vprot.serve.vram_manager import DEFAULT_MODEL_SPECS, resolve_model_name
 from vprot.serve.workers import CF_AF3_MODEL_DIALECTS
 from vprot.weights import (
     WEIGHT_REGISTRY,
@@ -377,7 +377,97 @@ UPSTREAM_SPECS: dict[str, dict[str, Any]] = {
         "install_hint": "Install upstream escalante-bio/mosaic.",
         "description": "Official Escalante Bio Mosaic reference implementation",
     },
+    "vprot-af2ig": {
+        "engine": "vprot-af2ig",
+        "arm": "vprot",
+        "repo_url": "https://github.com/nrbennet/dl_binder_design",
+        "license": "MIT (dl_binder_design) / CC BY 4.0 (AlphaFold 2 weights)",
+        "license_url": "https://github.com/nrbennet/dl_binder_design/blob/main/LICENSE",
+        "cli_command": (),
+        "python_module": "af2_initial_guess",
+        "install_hint": "Install upstream nrbennet/dl_binder_design.",
+        "description": "Official AF2 Initial Guess binder scoring reference implementation",
+    },
+    "vprot-openbind0": {
+        "engine": "vprot-openbind0",
+        "arm": "vprot",
+        "repo_url": "https://github.com/aqlaboratory/openfold-3",
+        "license": "Apache-2.0 (OpenFold3 / OpenBind-0)",
+        "license_url": "https://github.com/aqlaboratory/openfold-3/blob/main/LICENSE",
+        "cli_command": (),
+        "python_module": "openfold3",
+        "install_hint": "Install upstream aqlaboratory/openfold-3.",
+        "description": "Official OpenBind-0 / OpenFold3 reference implementation",
+    },
+    "vprot-opendde": {
+        "engine": "vprot-opendde",
+        "arm": "vprot",
+        "repo_url": "https://huggingface.co/sokrypton/af3-any-model",
+        "license": "OpenDDE License (via af3-any-model)",
+        "license_url": "https://huggingface.co/sokrypton/af3-any-model",
+        "cli_command": (),
+        "python_module": None,
+        "install_hint": "Use upstream OpenDDE release under the OpenDDE License.",
+        "description": "OpenDDE structure prediction reference",
+    },
+    "vprot-opendde2": {
+        "engine": "vprot-opendde2",
+        "arm": "vprot",
+        "repo_url": "https://huggingface.co/sokrypton/af3-any-model",
+        "license": "OpenDDE-v2 Community License (Aureka)",
+        "license_url": "https://huggingface.co/sokrypton/af3-any-model",
+        "cli_command": (),
+        "python_module": None,
+        "install_hint": "Use upstream OpenDDE-v2 release under the Aureka Community License.",
+        "description": "OpenDDE-v2 structure prediction reference",
+    },
+    "vprot-intellifold2": {
+        "engine": "vprot-intellifold2",
+        "arm": "vprot",
+        "repo_url": "https://huggingface.co/sokrypton/af3-any-model",
+        "license": "Apache-2.0 (IntelliFold-2)",
+        "license_url": "https://huggingface.co/sokrypton/af3-any-model",
+        "cli_command": (),
+        "python_module": "intellifold",
+        "install_hint": "Install upstream IntelliFold-2.",
+        "description": "Official IntelliFold-2 structure prediction reference",
+    },
+    "vprot-mol1": {
+        "engine": "vprot-mol1",
+        "arm": "vprot",
+        "repo_url": "https://huggingface.co/sokrypton/af3-any-model",
+        "license": "Apache-2.0 (Molence Bio Mol-1)",
+        "license_url": "https://huggingface.co/sokrypton/af3-any-model",
+        "cli_command": (),
+        "python_module": None,
+        "install_hint": "Install upstream Molence Bio Mol-1.",
+        "description": "Official Mol-1 structure prediction reference",
+    },
+    "vprot-helico": {
+        "engine": "vprot-helico",
+        "arm": "vprot",
+        "repo_url": "https://huggingface.co/sokrypton/af3-any-model",
+        "license": "Apache-2.0 (Open-Athena Helico)",
+        "license_url": "https://huggingface.co/sokrypton/af3-any-model",
+        "cli_command": (),
+        "python_module": "helico",
+        "install_hint": "Install upstream Open-Athena Helico.",
+        "description": "Official Helico contact-conditioned structure prediction reference",
+    },
 }
+
+_NATIVE_EXTENSION_MODULES: tuple[str, ...] = (
+    "vprot.design.bindcraft2._core",
+    "vprot.design.af2ig._core_af2ig",
+    "vprot.design.mosaic._core",
+)
+
+
+def _has_extension_module(mod_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
 
 _FAMILY_MODALITIES: dict[str, tuple[str, ...]] = {
     "fold": ("protein", "structure-prediction"),
@@ -394,7 +484,7 @@ def _probe_serve_model_binary(model_name: str) -> dict[str, bool]:
     if model_name == "vprot-esmfold2":
         return {"cf-ef2": find_colabfold_cuda_binary("cf-ef2") is not None}
     if model_name == "vprot-af2ig":
-        return {"cf-af2": find_colabfold_cuda_binary("cf-af2") is not None}
+        return {"vprot.design.af2ig._core_af2ig": _has_extension_module("vprot.design.af2ig._core_af2ig")}
     return {model_name: find_native_binary(model_name) is not None}
 
 
@@ -600,16 +690,208 @@ class VProtArm:
                     "seed": {"type": "integer", "default": 42},
                 },
             },
+            **{
+                cf_model: {
+                    "type": "object",
+                    "required": ["sequences"],
+                    "properties": {
+                        "sequences": {"type": "array", "items": {"type": "object"}, "description": "Chain dicts or protein sequences."},
+                        "recycles": {"type": "integer", "default": 3},
+                        "samples": {"type": "integer", "default": 1},
+                        "steps": {"type": "integer", "default": 200},
+                        "seed": {"type": "integer", "default": 42},
+                    },
+                }
+                for cf_model in (
+                    "vprot-af3",
+                    "vprot-chai1",
+                    "vprot-protenix2",
+                    "vprot-openfold3",
+                    "vprot-rf3",
+                    "vprot-openbind0",
+                    "vprot-opendde",
+                    "vprot-opendde2",
+                    "vprot-intellifold2",
+                    "vprot-mol1",
+                    "vprot-helico",
+                    "vprot-esmfold2",
+                )
+            },
+            "vprot-esmc": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["embed", "score"], "default": "embed"},
+                    "sequence": {"type": "string", "description": "Single protein sequence."},
+                    "sequences": {"type": "array", "items": {"type": "string"}, "description": "Batch of protein sequences."},
+                    "pool": {"type": "string", "enum": ["mean", "cls", "last", "none"], "default": "mean"},
+                    "layer": {"type": "integer", "default": -1},
+                },
+            },
+            "vprot-progen2": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["embed", "score", "generate"], "default": "embed"},
+                    "sequence": {"type": "string", "description": "Single protein sequence (embed/score)."},
+                    "sequences": {"type": "array", "items": {"type": "string"}, "description": "Batch of protein sequences."},
+                    "prompt": {"type": "string", "default": "1", "description": "Generation prompt (op='generate')."},
+                    "max_new_tokens": {"type": "integer", "default": 128},
+                    "num_samples": {"type": "integer", "default": 1},
+                    "temperature": {"type": "number", "default": 1.0},
+                    "top_p": {"type": "number", "default": 0.95},
+                    "top_k": {"type": "integer", "default": 0},
+                    "seed": {"type": "integer", "default": 42},
+                },
+            },
+            "vprot-esm-if1": {
+                "type": "object",
+                "properties": {
+                    "pdb": {"type": "string", "description": "Inline backbone PDB text."},
+                    "pdb_path": {"type": "string", "description": "Input backbone PDB path."},
+                    "num_seqs": {"type": "integer", "default": 8},
+                    "temp": {"type": "number", "default": 0.1},
+                    "chains_to_design": {"type": "string"},
+                    "seed": {"type": "integer", "default": 42},
+                },
+            },
+            "vprot-caliby": {
+                "type": "object",
+                "properties": {
+                    "pdb": {"type": "string", "description": "Inline backbone PDB text."},
+                    "pdb_path": {"type": "string", "description": "Input backbone PDB path."},
+                    "num_seqs": {"type": "integer", "default": 8},
+                    "temp": {"type": "number", "default": 0.1},
+                    "chains_to_design": {"type": "string"},
+                    "seed": {"type": "integer", "default": 42},
+                },
+            },
+            "vprot-rfdiff1": {
+                "type": "object",
+                "required": ["contig"],
+                "properties": {
+                    "contig": {"type": "string", "description": "RFdiffusion contig specification (e.g. '100-100' or 'A1-100/0 70-100')."},
+                    "pdb_path": {"type": "string", "description": "Optional target/motif PDB path."},
+                    "hotspots": {"type": "string", "description": "Optional target hotspot residues."},
+                    "num_designs": {"type": "integer", "default": 1},
+                    "steps": {"type": "integer", "default": 50},
+                    "seed": {"type": "integer", "default": 42},
+                },
+            },
+            "vprot-af2ig": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["score", "fold"], "default": "score"},
+                    "pdb": {"type": "string", "description": "Inline binder-target complex PDB text."},
+                    "pdb_path": {"type": "string", "description": "Input binder-target complex PDB path."},
+                    "binder_chain": {"type": "string"},
+                    "target_chain": {"type": "string"},
+                    "recycles": {"type": "integer", "default": 3},
+                    "use_initial_guess": {"type": "boolean", "default": True},
+                },
+            },
+            "vprot-pxdesign": {
+                "type": "object",
+                "properties": {
+                    "target_pdb": {"type": "string", "description": "Target structure PDB path."},
+                    "binder_length": {"type": "integer", "description": "Binder residue count."},
+                    "fixture_dir": {"type": "string", "description": "Pre-featurized PXDesign fixture directory."},
+                    "hotspots": {"type": "string"},
+                    "num_designs": {"type": "integer", "default": 1},
+                    "batch_size": {"type": "integer", "default": 1},
+                    "steps": {"type": "integer", "default": 400},
+                    "seed": {"type": "integer", "default": 42},
+                },
+            },
+            "vprot-atlasfold": {
+                "type": "object",
+                "properties": {
+                    "sequence": {"type": "string", "description": "Single monomer protein sequence."},
+                    "sequences": {"type": "array", "items": {"type": "string"}, "description": "Monomer or multimer chain sequences."},
+                    "recycles": {"type": "integer", "default": 3},
+                    "samples": {"type": "integer", "default": 1},
+                    "steps": {"type": "integer", "default": 200},
+                    "return_pae": {"type": "boolean", "default": False},
+                    "seed": {"type": "integer", "default": 42},
+                },
+            },
+            "vprot-genie3": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["uncond", "motif", "binder"], "default": "uncond"},
+                    "length": {"type": "integer", "default": 100},
+                    "target_pdb": {"type": "string"},
+                    "hotspots": {"type": "string"},
+                    "n_designs": {"type": "integer", "default": 1},
+                    "steps": {"type": "integer", "default": 100},
+                    "sampler": {"type": "string", "enum": ["ddim", "ddpm"], "default": "ddim"},
+                    "seed": {"type": "integer", "default": 42},
+                },
+            },
+            "vprot-rfd3": {
+                "type": "object",
+                "properties": {
+                    "contig": {"type": "string", "description": "RFdiffusion3 contig specification."},
+                    "input_pdb": {"type": "string", "description": "Input target/motif PDB path."},
+                    "spec_json": {"type": "string", "description": "RFdiffusion3 JSON design specification."},
+                    "fixture_dir": {"type": "string"},
+                    "hotspots": {"type": "string"},
+                    "n_designs": {"type": "integer", "default": 1},
+                    "steps": {"type": "integer", "default": 100},
+                    "seed": {"type": "integer", "default": 42},
+                },
+            },
+            "vprot-complexa": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["design", "decode"], "default": "design"},
+                    "target_pdb": {"type": "string", "description": "Target structure PDB path."},
+                    "binder_length": {"type": "integer", "default": 80},
+                    "hotspots": {"type": "string"},
+                    "n_designs": {"type": "integer", "default": 1},
+                    "batch_size": {"type": "integer", "default": 1},
+                    "steps": {"type": "integer", "default": 400},
+                    "seed": {"type": "integer", "default": 42},
+                },
+            },
+            "vprot-ef2inv": {
+                "type": "object",
+                "required": ["target_sequence"],
+                "properties": {
+                    "target_sequence": {"type": "string", "description": "Target protein amino-acid sequence."},
+                    "binder_len": {"type": "integer", "default": 80},
+                    "hotspots": {"type": "string"},
+                    "steps": {"type": "integer", "default": 150},
+                    "lr": {"type": "number", "default": 0.1},
+                    "lm_passes": {"type": "integer", "default": 4},
+                    "seed": {"type": "integer", "default": 0},
+                },
+            },
+            "vprot-mosaic": {
+                "type": "object",
+                "required": ["target_sequence"],
+                "properties": {
+                    "target_sequence": {"type": "string", "description": "Target protein amino-acid sequence."},
+                    "binder_length": {"type": "integer", "default": 80},
+                    "epitope": {"type": "string"},
+                    "steps": {"type": "integer", "default": 75},
+                    "steps2": {"type": "integer", "default": 50},
+                    "recycles": {"type": "integer", "default": 1},
+                    "seed": {"type": "integer", "default": 0},
+                },
+            },
         }
 
     def normalize_engine(self, engine: str) -> str:
         key = engine.strip().lower()
         try:
             return vprot_normalize_engine_name(key)
-        except ValueError:
-            if key in DEFAULT_MODEL_SPECS:
-                return key
-            raise
+        except ValueError as exc:
+            try:
+                return resolve_model_name(key)
+            except KeyError:
+                prefixed = f"vprot-{key}"
+                if prefixed in DEFAULT_MODEL_SPECS:
+                    return prefixed
+                raise exc
 
     def list_engines(self, *, weights_dir: Path | None = None) -> dict[str, dict[str, Any]]:
         hub_engines = vprot_list_engines(weights_dir=weights_dir)
@@ -637,8 +919,12 @@ class VProtArm:
             modes = ["fast", "exact"]
             if model_name in UPSTREAM_SPECS:
                 modes.append("upstream")
+            aliases = list(spec.aliases)
+            short = model_name.removeprefix("vprot-")
+            if short != model_name and short not in aliases:
+                aliases.append(short)
             entry = {
-                "aliases": list(spec.aliases),
+                "aliases": aliases,
                 "description": spec.description,
                 "modalities": list(_FAMILY_MODALITIES.get(spec.family, ("protein", spec.family))),
                 "precision_modes": ["fast", "exact"],
@@ -818,9 +1104,11 @@ class VProtArm:
         for cf_name in ("cf-af3", "cf-af2", "cf-ef2"):
             if find_colabfold_cuda_binary(cf_name) is not None:
                 found.append(cf_name)
+        extensions = [mod for mod in _NATIVE_EXTENSION_MODULES if _has_extension_module(mod)]
         return {
             "version": self.version,
             "native_binaries": found,
+            "native_extensions": extensions,
             "gpu_count": len(detect_gpus()),
         }
 
